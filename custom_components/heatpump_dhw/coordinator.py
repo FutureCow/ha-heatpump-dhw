@@ -1303,7 +1303,11 @@ class DHWCoordinator(DataUpdateCoordinator):
         if boiler_temp is not None and boiler_temp >= normal_temp - TEMP_HYSTERESIS:
             return None
 
-        if self._heating and self._active_mode in (MODE_PRICE, MODE_SCHEDULE):
+        # Only a running *price* session may finish here. A schedule session whose
+        # shower has passed used to land here too and was turned into a price
+        # session to normal_temp, heating straight through the evening peak while
+        # reporting "Lage prijs".
+        if self._heating and self._active_mode == MODE_PRICE:
             return MODE_PRICE, normal_temp
 
         if skip_predictive or price_too_high:
