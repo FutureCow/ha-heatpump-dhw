@@ -99,6 +99,8 @@ from .const import (
     DEFAULT_PRICE_THRESHOLD_EUR,
     PRICE_PLAUSIBLE_MAX_EUR,
     PRICE_PLAUSIBLE_MIN_EUR,
+    START_PENALTY_EUR,
+    ZONNEPLAN_QUARTER_DIVISOR,
     SUNNY_CONDITIONS,
     WEATHER_REFRESH_MINUTES,
     TEMP_HYSTERESIS,
@@ -955,6 +957,7 @@ class DHWCoordinator(DataUpdateCoordinator):
 
         Supported attribute formats:
         - Zonneplan app:      forecast [{datetime, electricity_price (millionths €)}]
+        - Zonneplan quarter:  forecast [{start_date, price_tax_included: {amount (1e-7 €)}}]
         - Zonneplan template: prices_today/prices_tomorrow [{time, price}]
         - Nordpool/ENTSOE:    raw_today/raw_tomorrow [{start, value}]
         - Tibber:             prices / price_info [{startsAt, total}]
@@ -996,6 +999,18 @@ class DHWCoordinator(DataUpdateCoordinator):
                     "price": float(entry["electricity_price"]) / divisor,
                 })
             fmt_name = f"Zonneplan-app(/{divisor:.0f})"
+
+        # ── Zonneplan app, quarter-hourly: forecast [{start_date, price_tax_included: {amount}}] ──
+        elif zp_forecast and isinstance(zp_forecast[0], dict) and "price_tax_included" in zp_forecast[0]:
+            for entry in zp_forecast:
+                amount = (entry.get("price_tax_included") or {}).get("amount")
+                if amount is None or "start_date" not in entry:
+                    continue
+                raw_entries.append({
+                    "time": entry["start_date"],
+                    "price": float(amount) / ZONNEPLAN_QUARTER_DIVISOR,
+                })
+            fmt_name = "Zonneplan-kwartier"
 
         # ── Zonneplan template: prices_today/prices_tomorrow [{time, price}] ──
         if not raw_entries:
@@ -1070,18 +1085,20 @@ class DHWCoordinator(DataUpdateCoordinator):
         _LOGGER.debug("%s: %d entries within window of %dh", DOMAIN, len(result), hours)
         return sorted(result, key=lambda x: x[0])
 
-    def _needed_cheap_hours(self, boiler_temp: float | None, target_temp: float) -> int:
-        """Calculate how many cheap hours are needed based on the learned heat-rate curve.
+    def _needed_slots(
+        self, boiler_temp: float | None, target_temp: float, slot_minutes: int
+    ) -> int:
+        """Number of price slots needed to reach target_temp, from the learned heat-rate curve.
 
         Uses `_estimate_heatup_hours` (temperature-bucketed rates) rather than
         a single flat average, since heating from cold is measurably faster
-        than the final approach to setpoint — a flat average overstates hours
-        needed for a cold start and understates them for a near-target top-up.
+        than the final approach to setpoint. Rounded up per slot, so a quarter
+        feed reserves 1:15 for a 70 minute heat-up instead of two full hours.
         """
         if boiler_temp is None or boiler_temp >= target_temp - TEMP_HYSTERESIS:
             return 0
         hours = self._estimate_heatup_hours(boiler_temp, target_temp)
-        return max(1, math.ceil(hours))
+        return max(1, math.ceil(round(hours * 60 / slot_minutes, 6)))
 
     def _upcoming_showers(
         self, now: datetime, schedules: list[dict], normal_temp: float, hours: int = 48
@@ -1105,6 +1122,116 @@ class DHWCoordinator(DataUpdateCoordinator):
         upcoming.sort(key=lambda x: x[0])
         return upcoming
 
+    @staticmethod
+    def _select_slots(
+        prices: list[tuple[datetime, float]],
+        n_slots: int,
+        slot_minutes: int,
+        consecutive: bool,
+        running: bool,
+    ) -> list[datetime]:
+        """Pick the n cheapest slots from a time-sorted price list.
+
+        Hourly slots are picked purely on price. With shorter slots that would
+        scatter single quarters and make the heat pump cycle for a fraction of a
+        cent, so every separate start counts as START_PENALTY_EUR extra. `running`
+        means the pump is already on in the first slot: continuing is not a start.
+        """
+        n = min(n_slots, len(prices))
+        if n <= 0:
+            return []
+        step = timedelta(minutes=slot_minutes)
+
+        if consecutive and n_slots > 1:
+            best: list[datetime] = []
+            best_cost = float("inf")
+            for i in range(len(prices) - n_slots + 1):
+                block = prices[i : i + n_slots]
+                if any(block[j + 1][0] - block[j][0] != step for j in range(n_slots - 1)):
+                    continue
+                total = sum(p for _, p in block)
+                if total < best_cost:
+                    best_cost = total
+                    best = [t for t, _ in block]
+            return best
+
+        if slot_minutes >= 60:
+            return sorted(t for t, _ in sorted(prices, key=lambda x: x[1])[:n])
+
+        # off[k] / on[k]: cheapest (cost, chosen indices as a linked list) with k
+        # slots chosen so far, the previous slot being off or on.
+        unset = (float("inf"), None)
+        off: list = [unset] * (n + 1)
+        on: list = [unset] * (n + 1)
+        off[0] = (0.0, None)
+        if running:
+            on[0] = (0.0, None)
+        for i, (t, price) in enumerate(prices):
+            if i and t - prices[i - 1][0] != step:
+                # Gap in the feed: the pump cannot run on across it.
+                off = [min(a, b, key=lambda x: x[0]) for a, b in zip(off, on)]
+                on = [unset] * (n + 1)
+            new_off = [min(a, b, key=lambda x: x[0]) for a, b in zip(off, on)]
+            new_on: list = [unset] * (n + 1)
+            for k in range(1, n + 1):
+                start = off[k - 1][0] + START_PENALTY_EUR
+                keep = on[k - 1][0]
+                cost, chain = (keep, on[k - 1][1]) if keep <= start else (start, off[k - 1][1])
+                if cost < float("inf"):
+                    new_on[k] = (cost + price, (i, chain))
+            off, on = new_off, new_on
+        chain = min(off[n], on[n], key=lambda x: x[0])[1]
+        chosen: list[datetime] = []
+        while chain is not None:
+            chosen.append(prices[chain[0]][0])
+            chain = chain[1]
+        return chosen[::-1]
+
+    def _plan_for_deadline(
+        self,
+        now: datetime,
+        shower_dt: datetime,
+        target_temp: float,
+        boiler_temp: float | None,
+    ) -> tuple[list[datetime], int] | None:
+        """Return (planned local slots, slot minutes), or None without a usable forecast."""
+        if self._needed_slots(boiler_temp, target_temp, 60) == 0:
+            return [], 60
+        # Only a safety buffer — the number of slots already covers the heating time.
+        # Subtracting a full heat-up here as well would count the same time twice
+        # and drag the block another heat-up-length earlier than necessary.
+        window_end = shower_dt - timedelta(minutes=DEADLINE_BUFFER_MINUTES)
+        if window_end <= now:
+            return [], 60
+        hours_to_end = math.ceil((window_end - now).total_seconds() / 3600) + 1
+        prices = self._get_forecast_prices(now, hours=hours_to_end)
+        if not prices:
+            return None
+        slot_minutes = self._detect_slot_minutes(prices)
+        current_slot = self._to_local_slot(now, now.tzinfo, slot_minutes)
+        feasible = [
+            (t, p) for t, p in prices
+            if self._to_local_slot(t, now.tzinfo, slot_minutes) >= current_slot
+            and t + timedelta(minutes=DEADLINE_BUFFER_MINUTES) <= shower_dt
+        ]
+        if not feasible:
+            return None
+        # `now` may be a later planning start, and then the pump is not running yet.
+        running = (
+            self._heating
+            and self._active_mode in (MODE_PRICE, MODE_SCHEDULE)
+            and self._to_local_slot(dt_util.now(), now.tzinfo, slot_minutes) == current_slot
+            and self._to_local_slot(feasible[0][0], now.tzinfo, slot_minutes) == current_slot
+        )
+        slots = self._select_slots(
+            feasible,
+            self._needed_slots(boiler_temp, target_temp, slot_minutes),
+            slot_minutes,
+            self._opt(OPT_PRICE_MODE_CONSECUTIVE, DEFAULT_PRICE_MODE_CONSECUTIVE),
+            running,
+        )
+        return [self._to_local_slot(t, now.tzinfo, slot_minutes) for t in slots], slot_minutes
+
     def _in_cheap_slot_for_deadline(
         self,
         now: datetime,
@@ -1113,60 +1240,11 @@ class DHWCoordinator(DataUpdateCoordinator):
         boiler_temp: float | None,
     ) -> bool | None:
         """Return True if now is a cheap heating slot for shower_dt, None if no forecast."""
-        n_needed = self._needed_cheap_hours(boiler_temp, target_temp)
-        if n_needed == 0:
-            return False
-        # Only a safety buffer — n_needed above already covers the heating hours.
-        # Subtracting a full heat-up here as well would count the same time twice
-        # and drag the block another heat-up-length earlier than necessary.
-        window_end = shower_dt - timedelta(minutes=DEADLINE_BUFFER_MINUTES)
-        if window_end <= now:
-            return False
-        hours_to_end = math.ceil((window_end - now).total_seconds() / 3600) + 1
-        prices = self._get_forecast_prices(now, hours=hours_to_end)
-        if not prices:
+        plan = self._plan_for_deadline(now, shower_dt, target_temp, boiler_temp)
+        if plan is None:
             return None
-        slot_minutes = self._detect_slot_minutes(prices)
-        current_slot = now.replace(
-            minute=(now.minute // slot_minutes) * slot_minutes,
-            second=0, microsecond=0,
-        )
-        feasible = [
-            (t, p) for t, p in prices
-            if self._to_local_slot(t, now.tzinfo, slot_minutes) >= current_slot
-            and t + timedelta(minutes=DEADLINE_BUFFER_MINUTES) <= shower_dt
-        ]
-        if not feasible:
-            return None
-        n_slots = n_needed * (60 // slot_minutes)
-        consecutive = self._opt(OPT_PRICE_MODE_CONSECUTIVE, DEFAULT_PRICE_MODE_CONSECUTIVE)
-        if consecutive and n_slots > 1:
-            slot_seconds = slot_minutes * 60
-            best_start: datetime | None = None
-            best_cost = float("inf")
-            for i in range(len(feasible) - n_slots + 1):
-                block = feasible[i : i + n_slots]
-                if any(
-                    (block[j + 1][0] - block[j][0]).total_seconds() != slot_seconds
-                    for j in range(n_slots - 1)
-                ):
-                    continue
-                total = sum(p for _, p in block)
-                if total < best_cost:
-                    best_cost = total
-                    best_start = block[0][0]
-            if best_start is None:
-                return False
-            block_end = best_start + timedelta(minutes=slot_minutes * n_slots)
-            ls = self._to_local_slot(best_start, now.tzinfo, slot_minutes)
-            le = self._to_local_slot(block_end, now.tzinfo, slot_minutes)
-            return ls <= current_slot < le
-        else:
-            cheapest_slots = {
-                self._to_local_slot(t, now.tzinfo, slot_minutes)
-                for t, _ in sorted(feasible, key=lambda x: x[1])[:n_slots]
-            }
-            return current_slot in cheapest_slots
+        slots, slot_minutes = plan
+        return self._to_local_slot(now, now.tzinfo, slot_minutes) in slots
 
     def _planned_slots_for_deadline(
         self,
@@ -1176,61 +1254,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         boiler_temp: float | None,
     ) -> list[datetime]:
         """Return sorted list of planned heating slot datetimes for a shower deadline."""
-        n_needed = self._needed_cheap_hours(boiler_temp, target_temp)
-        if n_needed == 0:
-            return []
-        # Only a safety buffer — n_needed above already covers the heating hours.
-        # Subtracting a full heat-up here as well would count the same time twice
-        # and drag the block another heat-up-length earlier than necessary.
-        window_end = shower_dt - timedelta(minutes=DEADLINE_BUFFER_MINUTES)
-        if window_end <= now:
-            return []
-        hours_to_end = math.ceil((window_end - now).total_seconds() / 3600) + 1
-        prices = self._get_forecast_prices(now, hours=hours_to_end)
-        if not prices:
-            return []
-        slot_minutes = self._detect_slot_minutes(prices)
-        current_slot = now.replace(
-            minute=(now.minute // slot_minutes) * slot_minutes,
-            second=0, microsecond=0,
-        )
-        feasible = [
-            (t, p) for t, p in prices
-            if self._to_local_slot(t, now.tzinfo, slot_minutes) >= current_slot
-            and t + timedelta(minutes=DEADLINE_BUFFER_MINUTES) <= shower_dt
-        ]
-        if not feasible:
-            return []
-        n_slots = n_needed * (60 // slot_minutes)
-        consecutive = self._opt(OPT_PRICE_MODE_CONSECUTIVE, DEFAULT_PRICE_MODE_CONSECUTIVE)
-        if consecutive and n_slots > 1:
-            slot_seconds = slot_minutes * 60
-            best_start: datetime | None = None
-            best_cost = float("inf")
-            for i in range(len(feasible) - n_slots + 1):
-                block = feasible[i : i + n_slots]
-                if any(
-                    (block[j + 1][0] - block[j][0]).total_seconds() != slot_seconds
-                    for j in range(n_slots - 1)
-                ):
-                    continue
-                total = sum(p for _, p in block)
-                if total < best_cost:
-                    best_cost = total
-                    best_start = block[0][0]
-            if best_start is None:
-                return []
-            return [
-                self._to_local_slot(
-                    best_start + timedelta(minutes=slot_minutes * i), now.tzinfo, slot_minutes
-                )
-                for i in range(n_slots)
-            ]
-        else:
-            cheapest = sorted(feasible, key=lambda x: x[1])[:n_slots]
-            return sorted(
-                self._to_local_slot(t, now.tzinfo, slot_minutes) for t, _ in cheapest
-            )
+        plan = self._plan_for_deadline(now, shower_dt, target_temp, boiler_temp)
+        return plan[0] if plan else []
 
     def _decide_price_schedule(
         self,

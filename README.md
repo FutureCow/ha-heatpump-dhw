@@ -81,6 +81,8 @@ De prijsvoorspelling sensor (`price_forecast_sensor`) wordt gebruikt voor de "go
 ```
 Gebruik hiervoor `sensor.zonneplan_current_electricity_tariff`.
 
+**Zonneplan app, per kwartier** — attribuut `forecast` met `start_date` en `price_tax_included.amount` (in tienmiljoensten van een euro). Gebruik `sensor.zonneplan_current_quarter_hourly_electricity_tariff` bij een kwartiercontract, zowel voor de prijsvoorspelling als voor de huidige prijs.
+
 **Zonneplan template** — attributen `prices_today` en `prices_tomorrow` met `time` en `price`:
 ```json
 [{"time": "2024-01-15T14:00:00+01:00", "price": 0.087}, ...]
@@ -235,7 +237,7 @@ Alle onderstaande opties zijn instelbaar via **Instellingen → Integraties → 
 | Prijsvenster douche schema (uur) | `24` | Hoe ver vooruit de forecast doorzocht wordt voor douche-planning (`0` = volledige beschikbare forecast) |
 | Prijsmodus: goedkoopste aaneengesloten blok | uit | Als aan: verwarmt in het goedkoopste aaneengesloten blok in plaats van losse goedkoopste uren |
 
-> **Slot-resolutie:** De prijsmodus ondersteunt automatisch 15-, 30- en 60-minuut prijsresolutie. De resolutie wordt per forecast automatisch herkend — geen configuratie nodig.
+> **Slot-resolutie:** De prijsmodus ondersteunt automatisch 15-, 30- en 60-minuut prijsresolutie. De resolutie wordt per forecast automatisch herkend — geen configuratie nodig. Bij slots korter dan een uur telt elke extra start van de warmtepomp mee als kosten, zodat hij niet pendelt voor een fractie van een cent.
 
 ### Temperaturen
 

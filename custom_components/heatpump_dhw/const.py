@@ -133,6 +133,15 @@ WEATHER_REFRESH_MINUTES = 60
 PRICE_PLAUSIBLE_MIN_EUR = 0.01
 PRICE_PLAUSIBLE_MAX_EUR = 2.00
 
+# Zonneplan's quarter-hourly feed reports ten-millionths of a euro. Fixed, not
+# guessed from the values: below about €0,20 both candidate scales look plausible.
+ZONNEPLAN_QUARTER_DIVISOR = 10_000_000.0
+
+# What one extra heat pump start must save, as a sum of €/kWh over the slots it
+# moves. Only used for slots shorter than an hour: 0,02 means a separate quarter
+# has to be 2 cents cheaper, a separate half hour 1 cent.
+START_PENALTY_EUR = 0.02
+
 # Specific heat of water: kJ per kg per °C
 WATER_SPECIFIC_HEAT_KJ = 4.186
 
@@ -150,7 +159,7 @@ HEAT_RATE_SAMPLE_MIN_RATE = 2.0  # °C/h floor for a curve sample; below this th
 # nothing about how fast the tank *can* heat in that band.
 DEADLINE_BUFFER_MINUTES = 15.0  # margin between the end of a planned heating
 # block and the shower deadline. NOT the heat-up time: the number of slots
-# reserved (see _needed_cheap_hours) already accounts for how long heating takes.
+# reserved (see _needed_slots) already accounts for how long heating takes.
 MIN_HEAT_UP_SAMPLE_MINUTES = 15.0  # ignore "sessions" shorter than this in heat_up_samples;
 # they complete instantly because the tank was already at temperature.
 # Month/year COP is withheld below this much heating energy: early in a period a
