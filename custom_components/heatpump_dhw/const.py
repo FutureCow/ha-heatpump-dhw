@@ -99,6 +99,11 @@ HEAT_UP_SAMPLE_SIZE = 10
 # Minimum temperature considered "hot enough" to stop tracking a session
 TEMP_HYSTERESIS = 1.0  # °C below target before we consider heating done
 
+# Smallest rise worth starting the heat pump for, °C. Start and stop used to be
+# the same temperature, so standing losses alone caused a ten minute run every
+# hour. 3 °C is about half an hour of heating and eight hours of standing loss.
+MIN_LIFT_C = 3.0
+
 # Update interval in seconds
 UPDATE_INTERVAL = 60
 

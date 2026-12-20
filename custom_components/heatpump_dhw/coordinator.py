@@ -103,6 +103,7 @@ from .const import (
     ZONNEPLAN_QUARTER_DIVISOR,
     SUNNY_CONDITIONS,
     WEATHER_REFRESH_MINUTES,
+    MIN_LIFT_C,
     TEMP_HYSTERESIS,
     UPDATE_INTERVAL,
     WATER_SPECIFIC_HEAT_KJ,
@@ -1257,6 +1258,40 @@ class DHWCoordinator(DataUpdateCoordinator):
         plan = self._plan_for_deadline(now, shower_dt, target_temp, boiler_temp)
         return plan[0] if plan else []
 
+    @staticmethod
+    def _lift_target(start_temp: float | None, target_temp: float, normal_temp: float) -> float:
+        """Target for a schedule session from start_temp: at least MIN_LIFT_C, at most normal_temp."""
+        if start_temp is None:
+            return target_temp
+        return max(target_temp, min(normal_temp, start_temp + MIN_LIFT_C + TEMP_HYSTERESIS))
+
+    def _price_topup_due(
+        self, now: datetime, boiler_temp: float | None, normal_temp: float
+    ) -> bool:
+        """Whether pure price mode may start a session to normal_temp.
+
+        Starting at the temperature where a session stops made the pump run ten
+        minutes every hour for 0,1 °C. A session therefore starts below the dead
+        band. Between MIN_LIFT_C and a wider band from the setpoint offset it also
+        starts when standing losses would leave the next shower too cold, so that
+        heat is bought in the cheap night instead of just before the deadline.
+        """
+        if boiler_temp is None:
+            return False
+        if boiler_temp < normal_temp - max(MIN_LIFT_C, self._effective_hysteresis()):
+            return True
+        if boiler_temp >= normal_temp - MIN_LIFT_C:
+            return False
+        ambient = self._ambient_temp(self._state_float(self.cfg.get(CONF_OUTSIDE_TEMP_SENSOR)))
+        loss_rate = self._loss_rate_at(boiler_temp, ambient)
+        schedules = self.entry.options.get(CONF_SHOWER_SCHEDULES, [])
+        upcoming = self._upcoming_showers(now, schedules, normal_temp, hours=24)
+        return any(
+            boiler_temp - loss_rate * (shower_dt - now).total_seconds() / 3600
+            < required_temp - TEMP_HYSTERESIS
+            for shower_dt, required_temp in upcoming
+        )
+
     def _decide_price_schedule(
         self,
         now: datetime,
@@ -1297,30 +1332,43 @@ class DHWCoordinator(DataUpdateCoordinator):
             use_preheat = preheat_temp < required_temp and hours_until > 12.0
             target_temp = preheat_temp if use_preheat else required_temp
 
-            if boiler_temp is not None and boiler_temp >= target_temp - TEMP_HYSTERESIS:
+            # A session that starts just below the target would be done within
+            # minutes. Let it lift the tank by at least MIN_LIFT_C instead.
+            running = self._heating and self._active_mode == MODE_SCHEDULE
+            lift_from = self._session_start_temp if running else None
+            if lift_from is None:
+                lift_from = boiler_temp
+            heat_to = self._lift_target(lift_from, target_temp, normal_temp)
+
+            if boiler_temp >= target_temp - TEMP_HYSTERESIS:
+                # Only for a session that started for this very target: after the
+                # shower has passed, the next one must not keep it running.
+                started_for_this = lift_from < target_temp - TEMP_HYSTERESIS
+                if running and started_for_this and boiler_temp < heat_to - TEMP_HYSTERESIS:
+                    return MODE_SCHEDULE, heat_to
                 continue
 
             # Emergency: heat regardless of price/predictive within 2× the time
             # actually needed to reach shower temperature from the current tank temp.
             heat_up_required = self._heat_up_minutes(boiler_temp, required_temp)
             if hours_until * 60 <= 2 * heat_up_required:
-                return MODE_SCHEDULE, required_temp
+                return MODE_SCHEDULE, max(required_temp, heat_to)
 
             if skip_predictive or price_too_high:
                 continue
 
             result = self._in_cheap_slot_for_deadline(
-                now, shower_dt, target_temp, boiler_temp
+                now, shower_dt, heat_to, boiler_temp
             )
             if result is True:
-                return MODE_SCHEDULE, target_temp
+                return MODE_SCHEDULE, heat_to
             if result is None:
                 # No forecast — keep running if already heating to avoid false interruption,
                 # otherwise fall back to fixed window near shower time.
                 if self._heating and self._active_mode in (MODE_PRICE, MODE_SCHEDULE):
-                    return MODE_SCHEDULE, target_temp
+                    return MODE_SCHEDULE, heat_to
                 if (shower_dt - now).total_seconds() / 60 <= heat_up_required + 10:
-                    return MODE_SCHEDULE, required_temp
+                    return MODE_SCHEDULE, max(required_temp, heat_to)
             # result is False: current slot is not a planned cheap slot → stop/don't start
 
         # ── Fallback: pure price mode — heat to normal_temp during cheap hours ──
@@ -1336,6 +1384,9 @@ class DHWCoordinator(DataUpdateCoordinator):
             return MODE_PRICE, normal_temp
 
         if skip_predictive or price_too_high:
+            return None
+
+        if not self._price_topup_due(now, boiler_temp, normal_temp):
             return None
 
         price_deadline = now + timedelta(hours=24)
@@ -1566,7 +1617,9 @@ class DHWCoordinator(DataUpdateCoordinator):
 
             # Phase 1: preheat if shower is far and preheat not yet reached
             if use_preheat and (boiler_temp is None or boiler_temp < preheat_temp - TEMP_HYSTERESIS):
-                slots = self._planned_slots_for_deadline(now, shower_dt, preheat_temp, boiler_temp)
+                slots = self._planned_slots_for_deadline(
+                    now, shower_dt, self._lift_target(boiler_temp, preheat_temp, normal_temp), boiler_temp
+                )
                 if slots:
                     future = [s for s in slots if s > now]
                     candidates.append(min(future) if future else now)
@@ -1579,7 +1632,8 @@ class DHWCoordinator(DataUpdateCoordinator):
             phase2_start = max(now, shower_dt - timedelta(hours=12))
             if phase2_start < shower_dt - timedelta(minutes=heat_up_required):
                 slots2 = self._planned_slots_for_deadline(
-                    phase2_start, shower_dt, required_temp, boiler_temp
+                    phase2_start, shower_dt,
+                    self._lift_target(boiler_temp, required_temp, normal_temp), boiler_temp
                 )
                 if slots2:
                     future2 = [s for s in slots2 if s > now]
@@ -1608,7 +1662,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         reported that nothing was planned while a cheap block was in fact waiting.
         Mirrors the fallback at the end of _decide_price_schedule.
         """
-        if boiler_temp is not None and boiler_temp >= normal_temp - TEMP_HYSTERESIS:
+        if not self._price_topup_due(now, boiler_temp, normal_temp):
             return []
         return self._planned_slots_for_deadline(
             now, now + timedelta(hours=24), normal_temp, boiler_temp
@@ -1636,13 +1690,16 @@ class DHWCoordinator(DataUpdateCoordinator):
 
             # Phase 1: preheat slots
             if use_preheat and (boiler_temp is None or boiler_temp < preheat_temp - TEMP_HYSTERESIS):
-                for slot in self._planned_slots_for_deadline(now, shower_dt, preheat_temp, boiler_temp):
+                for slot in self._planned_slots_for_deadline(
+                    now, shower_dt, self._lift_target(boiler_temp, preheat_temp, normal_temp), boiler_temp
+                ):
                     all_slots.add(slot.isoformat())
 
             # Phase 2: final-push slots within 12h window
             phase2_start = max(now, shower_dt - timedelta(hours=12))
             if phase2_start < shower_dt - timedelta(minutes=heat_up_required):
-                for slot in self._planned_slots_for_deadline(phase2_start, shower_dt, required_temp, boiler_temp):
+                for slot in self._planned_slots_for_deadline(phase2_start, shower_dt,
+                    self._lift_target(boiler_temp, required_temp, normal_temp), boiler_temp):
                     all_slots.add(slot.isoformat())
 
         if not all_slots:
