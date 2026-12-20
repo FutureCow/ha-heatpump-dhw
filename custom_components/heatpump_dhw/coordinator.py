@@ -1762,10 +1762,10 @@ class DHWCoordinator(DataUpdateCoordinator):
                     if fallback > now:
                         candidates.append(fallback)
 
-        if not candidates:
-            future = [s for s in self._price_fallback_slots(now, boiler_temp, normal_temp) if s > now]
-            if future:
-                candidates.append(min(future))
+        # Topping up on price runs next to the shower plan and often comes first
+        future = [s for s in self._price_fallback_slots(now, boiler_temp, normal_temp) if s > now]
+        if future:
+            candidates.append(min(future))
 
         return min(candidates) if candidates else None
 
@@ -1795,7 +1795,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         boiler_temp = self._state_float(self.cfg.get(CONF_BOILER_TEMP_SENSOR))
         normal_temp = self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP)
         preheat_temp = self._opt(OPT_PREHEAT_TEMP, DEFAULT_PREHEAT_TEMP)
-        all_slots: set[str] = set()
+        all_slots: set[datetime] = set()
 
         for shower_dt, required_temp in self._upcoming_showers(now, schedules, normal_temp):
             hours_until = (shower_dt - now).total_seconds() / 3600
@@ -1811,20 +1811,22 @@ class DHWCoordinator(DataUpdateCoordinator):
                 for slot in self._planned_slots_for_deadline(
                     now, shower_dt, self._lift_target(boiler_temp, preheat_temp, normal_temp), boiler_temp
                 ):
-                    all_slots.add(slot.isoformat())
+                    all_slots.add(slot)
 
             # Phase 2: final-push slots within 12h window
             phase2_start = max(now, shower_dt - timedelta(hours=12))
             if phase2_start < shower_dt - timedelta(minutes=heat_up_required):
                 for slot in self._planned_slots_for_deadline(phase2_start, shower_dt,
                     self._lift_target(boiler_temp, required_temp, normal_temp), boiler_temp):
-                    all_slots.add(slot.isoformat())
+                    all_slots.add(slot)
 
-        if not all_slots:
-            for slot in self._price_fallback_slots(now, boiler_temp, normal_temp):
-                all_slots.add(slot.isoformat())
+        # Topping up on price runs next to the shower plan. Once it starts it heats
+        # to normal_temp, so shower slots after that moment will not be needed.
+        topup = self._price_fallback_slots(now, boiler_temp, normal_temp)
+        if topup:
+            all_slots = {slot for slot in all_slots if slot < min(topup)} | set(topup)
 
-        return sorted(all_slots)
+        return [slot.isoformat() for slot in sorted(all_slots)]
 
     # ------------------------------------------------------------------
     # Hardware control

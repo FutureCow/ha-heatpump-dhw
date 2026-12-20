@@ -170,7 +170,6 @@ next_heating_sensor: sensor.dhw_next_heating
 heat_up_sensor: sensor.dhw_heat_up_duration_min  # optioneel
 price_forecast_sensor: sensor.zonneplan_current_electricity_tariff  # voor prijsgrafiek
 target_temp_sensor: number.boiler_setpoint    # optioneel, doeltemperatuur in grafiek
-cheap_hours: 2                                # optioneel, goedkoopste N blokken markeren
 solar_switch: switch.dhw_solar_mode
 price_switch: switch.dhw_price_mode
 boost_switch: switch.dhw_boost_mode
@@ -193,7 +192,6 @@ heat_now_button: button.heat_pump_dhw_airwell_zet_aan  # optioneel, directe verw
 | `heat_up_sensor` | — | Gemiddelde opwarmtijd in minuten |
 | `price_forecast_sensor` | — | Prijsvoorspelling sensor (zelfde als in integratie-configuratie) — activeert de prijsgrafiek |
 | `target_temp_sensor` | — | Setpoint-entiteit van de boiler; als niet opgegeven wordt de doeltemperatuur uit de statustekst gehaald |
-| `cheap_hours` | — | Hoeveel goedkoopste blokken in de grafiek te markeren (standaard `2`) |
 | `solar_switch` | — | Schakelaar zonne-energiemodus |
 | `price_switch` | — | Schakelaar prijsmodus |
 | `boost_switch` | — | Schakelaar boost modus |

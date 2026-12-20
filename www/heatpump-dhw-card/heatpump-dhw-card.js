@@ -1,5 +1,5 @@
 /**
- * Heat Pump DHW Card — v2.18
+ * Heat Pump DHW Card — v2.19
  *
  * Configuratie:
  *   type: custom:heatpump-dhw-card
@@ -13,11 +13,10 @@
  *   next_heating_sensor: sensor.dhw_next_heating
  *   price_forecast_sensor: sensor.dynamic_electricity_price  # voor prijsgrafiek
  *   target_temp_sensor: number.boiler_setpoint  # optioneel, doeltemperatuur
- *   cheap_hours: 2                      # optioneel, goedkoopste blokken markeren in grafiek
  *   solar_switch: switch.dhw_solar_mode
  *   price_switch: switch.dhw_price_mode
  *   boost_switch: switch.dhw_boost_mode
- *   vacation_switch: switch.dhw_vacation_mode
+ *   vacation_switch: switch.dhw_on_vacation
  *   legionella_switch: switch.dhw_legionella_mode
  *   manual_switch: switch.dhw_manual_mode   # grote aan/uit knop bovenaan
  */
@@ -25,6 +24,7 @@
 const MODE_COLORS = {
   solar:      "#f59e0b",
   boost:      "#f97316",
+  price:      "#22c55e",
   schedule:   "#3b82f6",
   legionella: "#ef4444",
   vacation:   "#a78bfa",
@@ -36,6 +36,7 @@ const MODE_COLORS = {
 const MODE_LABELS = {
   solar:      "Zonne-energie",
   boost:      "Boost",
+  price:      "Lage prijs",
   schedule:   "Douche schema",
   legionella: "Legionella run",
   vacation:   "Vakantie",
@@ -44,7 +45,7 @@ const MODE_LABELS = {
   anti_block: "Anti-blokkeer",
 };
 
-const HEATING_MODES = new Set(["solar", "boost", "schedule", "legionella", "manual", "anti_block"]);
+const HEATING_MODES = new Set(["solar", "boost", "price", "schedule", "legionella", "manual", "anti_block"]);
 
 class HeatpumpDhwCard extends HTMLElement {
   setConfig(config) {
@@ -127,6 +128,14 @@ class HeatpumpDhwCard extends HTMLElement {
       }));
     }
 
+    // Zonneplan app per quarter: forecast [{start_date, price_tax_included: {amount}}]
+    if (zp.length && zp[0]?.price_tax_included !== undefined) {
+      entries = zp.filter(e => e.start_date && e.price_tax_included?.amount != null).map(e => ({
+        start: new Date(e.start_date),
+        price: parseFloat(e.price_tax_included.amount) / 1e7,
+      }));
+    }
+
     // Zonneplan template: prices_today/prices_tomorrow [{time, price}]
     if (!entries.length) {
       for (const k of ["prices_today", "prices_tomorrow"])
@@ -200,10 +209,10 @@ class HeatpumpDhwCard extends HTMLElement {
     const now = Date.now();
     const curSlotMs = Math.floor(now / slotMs) * slotMs;
 
-    // Show 24 bars from current slot (window in hours depends on slot size)
+    // Show 24 hours from the current slot
     const bars = allPrices
       .filter(e => e.start.getTime() >= curSlotMs)
-      .slice(0, 24);
+      .slice(0, 24 * 60 / slotMin);
 
     if (!bars.length) return "";
 
@@ -231,7 +240,11 @@ class HeatpumpDhwCard extends HTMLElement {
       return `rgb(${Math.round(245 - 6 * tt)},${Math.round(158 - 90 * tt)},${Math.round(11 + 57 * tt)})`;
     };
 
-    const labelEvery = slotMin === 15 ? 4 : slotMin === 30 ? 2 : 1;
+    // Short slots make narrow bars: no gap between them, and a label only every 3 hours
+    // (not at the very end, where it would be cut off)
+    const narrow = slotMin < 60;
+    const hasLabel = (d, i) => !narrow
+      || (d.getMinutes() === 0 && d.getHours() % 3 === 0 && i <= bars.length - 120 / slotMin);
 
     const barHtml = bars.map((entry, i) => {
       const ms = entry.start.getTime();
@@ -241,12 +254,9 @@ class HeatpumpDhwCard extends HTMLElement {
       const heightPct = (15 + ((entry.price - minP) / range) * 72).toFixed(1);
       const color = priceColor(entry.price);
 
-      const showLabel = i % labelEvery === 0;
+      const showLabel = hasLabel(entry.start, i);
       const label = showLabel
-        ? entry.start.toLocaleTimeString("nl-NL", {
-            hour: "2-digit",
-            minute: slotMin < 60 ? "2-digit" : undefined,
-          })
+        ? entry.start.toLocaleTimeString("nl-NL", { hour: "2-digit", minute: narrow ? "2-digit" : undefined })
         : "";
 
       const innerStyle = isCheap
@@ -255,11 +265,11 @@ class HeatpumpDhwCard extends HTMLElement {
 
       return `<div style="display:flex;flex-direction:column;align-items:center;flex:1;min-width:0;">
         <div style="flex:1;display:flex;flex-direction:column;align-items:center;width:100%;${innerStyle}">
-          <div style="flex:1;display:flex;align-items:flex-end;width:100%;padding:0 1px;">
-            <div style="width:100%;height:${heightPct}%;background:${color};border-radius:2px 2px 0 0;"></div>
+          <div style="flex:1;display:flex;align-items:flex-end;width:100%;padding:0 ${narrow ? 0 : 1}px;">
+            <div style="width:100%;height:${heightPct}%;background:${color};border-radius:${narrow ? "0" : "2px 2px 0 0"};"></div>
           </div>
         </div>
-        <div style="font-size:8.5px;color:var(--secondary-text-color);text-align:center;margin-top:2px;overflow:hidden;white-space:nowrap;width:100%;">${label}</div>
+        <div style="font-size:8.5px;color:var(--secondary-text-color);text-align:${narrow ? "left" : "center"};margin-top:2px;height:12px;overflow:${narrow ? "visible" : "hidden"};white-space:nowrap;width:100%;">${label}</div>
       </div>`;
     }).join("");
 
@@ -275,7 +285,7 @@ class HeatpumpDhwCard extends HTMLElement {
           <span style="color:#ef4444;font-weight:700;">■</span>&thinsp;${fmt(maxP)}
         </span>
       </div>
-      <div style="display:flex;height:90px;align-items:stretch;gap:1px;background:var(--secondary-background-color,#f3f4f6);border-radius:10px;padding:0 6px;overflow:hidden;">
+      <div style="display:flex;height:90px;align-items:stretch;gap:${narrow ? 0 : 1}px;background:var(--secondary-background-color,#f3f4f6);border-radius:10px;padding:0 6px;overflow:hidden;">
         ${barHtml}
       </div>
     </div>`;
@@ -300,7 +310,6 @@ class HeatpumpDhwCard extends HTMLElement {
     const tempVal    = parseFloat(temp);
     const tempColor  = this._tempColor(tempVal);
     const title      = c.title || "Warmtepomp Boiler";
-    const cheapHours = parseInt(c.cheap_hours) || 2;
 
     // Target temperature: dedicated sensor → parse from status text
     const targetRaw  = c.target_temp_sensor ? parseFloat(this._state(c.target_temp_sensor)) : NaN;
@@ -317,12 +326,12 @@ class HeatpumpDhwCard extends HTMLElement {
     const nextHeatState  = c.next_heating_sensor ? this._hass.states[c.next_heating_sensor] : null;
     const plannedSlots   = nextHeatState?.attributes?.planned_heating_slots || [];
     // Derive expected duration from planned slots so it always matches the white bars shown
+    // The smallest step in the plan is the slot length; with a single slot, take it from the prices.
     let plannedMinutes = null;
-    if (plannedSlots.length >= 2) {
-      const slotMs = Math.abs(new Date(plannedSlots[1]) - new Date(plannedSlots[0]));
-      plannedMinutes = Math.round(plannedSlots.length * slotMs / 60000);
-    } else if (plannedSlots.length === 1) {
-      plannedMinutes = 60;
+    if (plannedSlots.length) {
+      const starts = plannedSlots.length > 1 ? plannedSlots.map(s => new Date(s)) : allPrices.slice(0, 2).map(p => p.start);
+      const steps = starts.slice(1).map((t, i) => t - starts[i]).filter(ms => ms > 0);
+      plannedMinutes = Math.round(plannedSlots.length * (steps.length ? Math.min(...steps) : 3600000) / 60000);
     }
     const chartHtml      = c.price_forecast_sensor
       ? this._renderPriceChart(allPrices, plannedSlots)
@@ -454,7 +463,6 @@ class HeatpumpDhwCard extends HTMLElement {
       next_heating_sensor: "sensor.dhw_next_heating",
       price_forecast_sensor: "sensor.dynamic_electricity_price",
       target_temp_sensor: "",
-      cheap_hours: 2,
       solar_switch: "switch.dhw_solar_mode",
       price_switch: "switch.dhw_price_mode",
       boost_switch: "switch.dhw_boost_mode",

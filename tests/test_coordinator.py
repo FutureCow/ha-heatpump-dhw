@@ -1,7 +1,7 @@
 """One test per way the controller has misbehaved, or could."""
 import asyncio
 
-from conftest import CURVE
+from conftest import CLOCK, CURVE
 
 
 def simulate(r, minutes, temp, each=lambda: None):
@@ -280,3 +280,37 @@ def test_normal_setpoint_is_restored_when_boost_ends_right_after_the_start(rig):
     r.c.boost_mode_enabled = False
     r.tick(10)
     assert not r.on and r.setpoints[-1] == 55
+
+
+# 11. The plan on display is the plan that runs
+
+def cheapest_around(hour):
+    return lambda h: 0.30 + 0.01 * abs(h % 24 - hour)
+
+
+def test_shown_plan_starts_when_the_pump_will_start(rig):
+    """A tank at 47 °C is topped up at 02:00, before the shower plan opens at 05:00."""
+    r = rig(47, hour=0, showers=[("17:00", 50)])
+    r.prices(cheapest_around(2))
+    data = r.tick()
+    shown = data["planned_heating_slots"][0]
+    assert data["next_heating"] == shown
+    while not r.on:
+        started = CLOCK[0]
+        r.tick()
+    assert started.isoformat() == shown
+
+
+def test_shower_slots_after_the_top_up_are_not_shown(rig):
+    r = rig(47, hour=0, showers=[("17:00", 50)])
+    r.prices(cheapest_around(2))
+    hours = [slot[11:13] for slot in r.tick()["planned_heating_slots"]]
+    assert hours and max(hours) < "05"
+
+
+def test_shower_slots_before_the_top_up_stay_visible(rig):
+    r = rig(47, hour=14, showers=[("17:00", 50)])
+    r.prices(lambda h: 0.4 if h < 22 else 0.2)
+    data = r.tick()
+    assert data["planned_heating_slots"][0][11:13] < "17"
+    assert data["next_heating"] is None or data["next_heating"][11:13] < "17"
