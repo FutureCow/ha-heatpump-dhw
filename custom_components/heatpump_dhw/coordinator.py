@@ -64,6 +64,8 @@ from .const import (
     HEAT_UP_SAMPLE_SIZE,
     LEGIONELLA_MAX_RUN_MINUTES,
     MAX_METER_DELTA_KWH,
+    METER_DIP_TOLERANCE_KWH,
+    METER_RESET_CONFIRM_MINUTES,
     MIN_CYCLE_MINUTES,
     MIN_HEAT_UP_SAMPLE_MINUTES,
     DRAW_OFF_DROP_C,
@@ -102,6 +104,7 @@ from .const import (
     START_PENALTY_EUR,
     ZONNEPLAN_QUARTER_DIVISOR,
     SUNNY_CONDITIONS,
+    SURPLUS_STOP_DELAY_MINUTES,
     WEATHER_REFRESH_MINUTES,
     MIN_LIFT_C,
     TEMP_HYSTERESIS,
@@ -152,13 +155,20 @@ class DHWCoordinator(DataUpdateCoordinator):
 
         # Runtime state
         self._active_mode: str = MODE_IDLE
-        # Tomorrow's forecast, refreshed by _refresh_tomorrow_forecast because the
-        # weather entity no longer carries it as an attribute.
-        self._tomorrow_sunny: bool = False
+        # Mode the hardware was last set up for. _active_mode can run ahead of it
+        # while the anti-short-cycle timer holds back a start or a stop.
+        self._applied_mode: str = MODE_IDLE
+        # Forecast for the coming daylight, refreshed by _refresh_sunny_forecast
+        # because the weather entity no longer carries it as an attribute.
+        self._sunny_ahead: bool = False
         self._weather_checked: datetime | None = None
         self._heating: bool = False
         self._last_switch_time: datetime | None = None
         self._anti_block_start: datetime | None = None
+        # Shower an emergency session was started for; see _decide_price_schedule
+        self._emergency_shower: datetime | None = None
+        # Since when a running solar/boost session has had too little surplus
+        self._surplus_low_since: datetime | None = None
 
         # Session tracking
         self._session_start: datetime | None = None
@@ -167,7 +177,6 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._last_session: dict = {}
         self._session_notified: bool = False
         self._session_target_temp: float | None = None
-        self._last_set_temp: float | None = None
         # Highest temperature already counted as stored heat this session; see
         # _counted_rise. _draw_off is set while the tank is being emptied.
         self._thermal_ref_temp: float | None = None
@@ -178,9 +187,12 @@ class DHWCoordinator(DataUpdateCoordinator):
         # stored values, and must never be allowed to persist those over good data.
         self._store_loaded: bool = False
         self._store_existed: bool = False
+        self._stopped: bool = False
 
         # Energy meter tracking
         self._energy_meter_prev: float | None = None
+        self._meter_last: float | None = None  # last reading accepted by _usable_meter
+        self._meter_low_since: datetime | None = None
         self._month_start_meter: float | None = None
         self._year_start_meter: float | None = None
 
@@ -222,7 +234,6 @@ class DHWCoordinator(DataUpdateCoordinator):
         self.vacation_mode_enabled: bool = False
 
         self._manual_heat: bool = False
-        self._manual_heat_start_temp: float | None = None  # boilertemp bij activatie
         self._manual_heat_since: datetime | None = None   # tijdstip van activatie
 
         # Absence tracking for delayed vacation mode
@@ -247,11 +258,7 @@ class DHWCoordinator(DataUpdateCoordinator):
     @manual_heat_enabled.setter
     def manual_heat_enabled(self, value: bool) -> None:
         self._manual_heat = value
-        if value:
-            self._manual_heat_since = dt_util.now()
-        else:
-            self._manual_heat_start_temp = None
-            self._manual_heat_since = None
+        self._manual_heat_since = dt_util.now() if value else None
 
     # ------------------------------------------------------------------
     # Setup / teardown
@@ -320,6 +327,23 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._year_start_meter = stored.get("year_start_meter")
         self._last_session = stored.get("last_session", {})
         self._session_start_temp = stored.get("session_start_temp")
+        self._meter_last = stored.get("meter_last")
+        if self._meter_last is None and self._month_start_meter is not None:
+            self._meter_last = self._month_start_meter + self._monthly_kwh
+        self._manual_heat = stored.get("manual_heat", False)
+        self._manual_heat_since = self._stored_time(stored, "manual_heat_since")
+        # A session in progress carries on: without its mode it would count as a
+        # new start, and a tank that is nearly warm does not qualify for one. If
+        # the pump was switched off meanwhile, _sync_switch_state ends it.
+        if stored.get("heating", False):
+            self._heating = True
+            self._active_mode = stored.get("active_mode", MODE_IDLE)
+            self._applied_mode = stored.get("applied_mode", MODE_IDLE)
+            self._session_start = self._stored_time(stored, "session_start")
+            self._session_start_meter = stored.get("session_start_meter")
+            self._session_target_temp = stored.get("session_target_temp")
+            self._session_notified = stored.get("session_notified", False)
+            self._emergency_shower = self._stored_time(stored, "emergency_shower")
 
         opts = self.entry.options
         self.solar_mode_enabled = stored.get("solar_mode_enabled", opts.get(OPT_SOLAR_MODE_ENABLED, True))
@@ -331,10 +355,20 @@ class DHWCoordinator(DataUpdateCoordinator):
         # Every field above parsed without raising — persisting is now safe.
         self._store_loaded = True
 
+    @staticmethod
+    def _stored_time(stored: dict, key: str) -> datetime | None:
+        raw = stored.get(key)
+        return datetime.fromisoformat(raw) if raw else None
+
     async def async_shutdown(self) -> None:
+        await super().async_shutdown()
         await self._save_state()
+        # A tick still in flight must not overwrite what a new coordinator saves.
+        self._stopped = True
 
     async def _save_state(self) -> None:
+        if self._stopped:
+            return
         if not self._store_loaded:
             # async_setup aborted part-way, so most attributes still hold their
             # __init__ defaults. Writing them would replace months of accumulated
@@ -379,6 +413,17 @@ class DHWCoordinator(DataUpdateCoordinator):
                 "year_start_meter": self._year_start_meter,
                 "last_session": self._last_session,
                 "session_start_temp": self._session_start_temp,
+                "meter_last": self._meter_last,
+                "manual_heat": self._manual_heat,
+                "manual_heat_since": self._manual_heat_since.isoformat() if self._manual_heat_since else None,
+                "heating": self._heating,
+                "active_mode": self._active_mode,
+                "applied_mode": self._applied_mode,
+                "session_start": self._session_start.isoformat() if self._session_start else None,
+                "session_start_meter": self._session_start_meter,
+                "session_target_temp": self._session_target_temp,
+                "session_notified": self._session_notified,
+                "emergency_shower": self._emergency_shower.isoformat() if self._emergency_shower else None,
                 "vacation_active": self._vacation_active,
             }
         )
@@ -455,12 +500,12 @@ class DHWCoordinator(DataUpdateCoordinator):
             return None
         return state.state in ("on", "home", "true", "True")
 
-    def _weather_forecast_tomorrow_sunny(self) -> bool:
-        """Return True if tomorrow's forecast looks sunny, from the cache."""
-        return self._tomorrow_sunny
+    async def _refresh_sunny_forecast(self, now: datetime) -> None:
+        """Cache whether the coming daylight looks sunny, for predictive heating.
 
-    async def _refresh_tomorrow_forecast(self, now: datetime) -> None:
-        """Cache tomorrow's weather condition for predictive heating.
+        Until noon that is today, after noon tomorrow. Always taking tomorrow
+        skipped the day about to start from midnight on, right when the cheap
+        night hours are decided.
 
         The daily forecast used to live in the weather entity's `forecast`
         attribute. Home Assistant removed that attribute, so reading it there
@@ -471,7 +516,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         """
         entity_id = self.cfg.get(CONF_WEATHER_ENTITY)
         if not entity_id:
-            self._tomorrow_sunny = False
+            self._sunny_ahead = False
             return
         if (
             self._weather_checked is not None
@@ -496,20 +541,23 @@ class DHWCoordinator(DataUpdateCoordinator):
             return
 
         forecast = (response or {}).get(entity_id, {}).get("forecast", [])
-        tomorrow = (now + timedelta(days=1)).date()
+        coming_day = (now + timedelta(hours=12)).date()
         for entry in forecast:
             try:
-                entry_date = datetime.fromisoformat(entry.get("datetime", "")).date()
+                entry_time = self._parse_iso(entry.get("datetime", ""))
             except (ValueError, TypeError):
                 continue
-            if entry_date == tomorrow:
-                self._tomorrow_sunny = entry.get("condition", "") in SUNNY_CONDITIONS
+            if entry_time.tzinfo is not None:
+                # Local midnight is often given in UTC, which is the day before.
+                entry_time = entry_time.astimezone(now.tzinfo)
+            if entry_time.date() == coming_day:
+                self._sunny_ahead = entry.get("condition", "") in SUNNY_CONDITIONS
                 _LOGGER.debug(
-                    "DHW: morgen %s → zonnig=%s",
-                    entry.get("condition", "?"), self._tomorrow_sunny,
+                    "DHW: %s %s → zonnig=%s",
+                    coming_day, entry.get("condition", "?"), self._sunny_ahead,
                 )
                 return
-        self._tomorrow_sunny = False
+        self._sunny_ahead = False
 
     # ------------------------------------------------------------------
     # Core update loop
@@ -522,12 +570,13 @@ class DHWCoordinator(DataUpdateCoordinator):
             self._read_sensors()
         )
         ambient_temp = self._ambient_temp(outside_temp)
+        meter_kwh = self._usable_meter(meter_kwh, now)
         self._init_meter_baselines(meter_kwh)
         self._sync_switch_state(now)
-        await self._refresh_tomorrow_forecast(now)
+        await self._refresh_sunny_forecast(now)
 
         desired_mode, desired_temp = self._decide_mode(
-            now, boiler_temp, surplus_w, price_eur, present
+            now, boiler_temp, surplus_w, price_eur, present, power_w
         )
 
         await self._track_session(
@@ -571,6 +620,42 @@ class DHWCoordinator(DataUpdateCoordinator):
         """
         room = self._state_float(self.cfg.get(CONF_AMBIENT_TEMP_SENSOR))
         return room if room is not None else outside_temp
+
+    def _usable_meter(self, meter_kwh: float | None, now: datetime) -> float | None:
+        """Return the meter reading, or None while the meter reads lower than before.
+
+        A Zigbee plug reports 0 kWh while it boots. Passing that on made the month
+        and year totals negative, and a drop followed by the real reading counts
+        as fresh consumption in the energy statistics. A reading that stays lower
+        is a replaced or reset meter: the baselines then move along, so the totals
+        carry on. Zero is never accepted as such, because nothing is lost by
+        waiting until the new meter has counted something.
+        """
+        if meter_kwh is None:
+            return None
+        last = self._meter_last
+        if last is None or meter_kwh >= last - METER_DIP_TOLERANCE_KWH:
+            self._meter_last = meter_kwh
+            self._meter_low_since = None
+            return meter_kwh
+        if meter_kwh <= 0:
+            self._meter_low_since = None
+            return None
+        if self._meter_low_since is None:
+            self._meter_low_since = now
+        if (now - self._meter_low_since).total_seconds() < METER_RESET_CONFIRM_MINUTES * 60:
+            return None
+        _LOGGER.warning(
+            "DHW: energiemeter staat blijvend lager (%.2f → %.2f kWh), totalen tellen door vanaf de nieuwe stand",
+            last, meter_kwh,
+        )
+        for attr in ("_month_start_meter", "_year_start_meter", "_session_start_meter"):
+            start = getattr(self, attr)
+            if start is not None:
+                setattr(self, attr, start + meter_kwh - last)
+        self._meter_last = meter_kwh
+        self._meter_low_since = None
+        return meter_kwh
 
     def _init_meter_baselines(self, meter_kwh: float | None) -> None:
         """Set month/year meter baselines on first reading.
@@ -626,9 +711,12 @@ class DHWCoordinator(DataUpdateCoordinator):
             if actual_on and self._session_start is None:
                 self._session_start = now
                 # _session_start_temp is already restored from storage in async_setup
+            if not actual_on:
+                self._applied_mode = MODE_IDLE
 
     def _handle_period_resets(self, meter_kwh: float | None, now: datetime) -> None:
         """Reset monthly/yearly accumulators on rollover and sync kWh with the live meter."""
+        rollover_meter = meter_kwh if meter_kwh is not None else self._meter_last
         if now.month != self._monthly_month:
             _LOGGER.debug(
                 "DHW: maandelijkse reset (opgeslagen maand=%s, huidige maand=%s, kosten voor reset=%.3f)",
@@ -639,7 +727,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             self._monthly_thermal_kwh = 0.0
             self._monthly_heating_kwh = 0.0
             self._monthly_month = now.month
-            self._month_start_meter = meter_kwh
+            self._month_start_meter = rollover_meter
         if now.year != self._yearly_year:
             _LOGGER.debug(
                 "DHW: jaarlijkse reset (opgeslagen jaar=%s, huidig jaar=%s, kosten voor reset=%.3f)",
@@ -650,7 +738,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             self._yearly_thermal_kwh = 0.0
             self._yearly_heating_kwh = 0.0
             self._yearly_year = now.year
-            self._year_start_meter = meter_kwh
+            self._year_start_meter = rollover_meter
 
         if meter_kwh is not None:
             if self._month_start_meter is not None:
@@ -1305,7 +1393,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         For each upcoming shower finds cheapest hours in [now .. deadline - buffer],
         with the number of hours derived from the learned heat-rate curve.
         Emergency heating fires within 2x the estimated heat-up time regardless of
-        price or predictive flag.
+        price or predictive flag, and then runs on until the water is hot: judged
+        anew every minute, the tank warming up would itself end the emergency.
         Returns (MODE_SCHEDULE, target_temp) or None.
         """
         # Without a tank temperature there is nothing to plan on. An unknown reading
@@ -1326,6 +1415,9 @@ class DHWCoordinator(DataUpdateCoordinator):
         schedules = self.entry.options.get(CONF_SHOWER_SCHEDULES, [])
         preheat_temp = self._opt(OPT_PREHEAT_TEMP, DEFAULT_PREHEAT_TEMP)
         upcoming = self._upcoming_showers(now, schedules, normal_temp)
+        running = self._heating and self._active_mode == MODE_SCHEDULE
+        if not running:
+            self._emergency_shower = None
 
         for shower_dt, required_temp in upcoming:
             hours_until = (shower_dt - now).total_seconds() / 3600
@@ -1334,7 +1426,6 @@ class DHWCoordinator(DataUpdateCoordinator):
 
             # A session that starts just below the target would be done within
             # minutes. Let it lift the tank by at least MIN_LIFT_C instead.
-            running = self._heating and self._active_mode == MODE_SCHEDULE
             lift_from = self._session_start_temp if running else None
             if lift_from is None:
                 lift_from = boiler_temp
@@ -1351,7 +1442,8 @@ class DHWCoordinator(DataUpdateCoordinator):
             # Emergency: heat regardless of price/predictive within 2× the time
             # actually needed to reach shower temperature from the current tank temp.
             heat_up_required = self._heat_up_minutes(boiler_temp, required_temp)
-            if hours_until * 60 <= 2 * heat_up_required:
+            if self._emergency_shower == shower_dt or hours_until * 60 <= 2 * heat_up_required:
+                self._emergency_shower = shower_dt
                 return MODE_SCHEDULE, max(required_temp, heat_to)
 
             if skip_predictive or price_too_high:
@@ -1399,6 +1491,36 @@ class DHWCoordinator(DataUpdateCoordinator):
 
         return None
 
+    def _surplus_available(
+        self, mode: str, threshold: float, surplus_w: float | None, power_w: float | None, now: datetime
+    ) -> bool:
+        """Whether there is enough solar surplus to start, or go on with, this mode.
+
+        The pump eats its own surplus, so what it draws is added back; otherwise a
+        session starting at the threshold ends itself the next minute. Without a
+        power sensor any surplus left over will do. Exactly 0 says nothing while
+        the pump runs: many sensors stop there when power is drawn from the grid.
+        A running session only ends after SURPLUS_STOP_DELAY_MINUTES without
+        enough surplus, so a passing cloud does not cost a start.
+        """
+        if surplus_w is None:
+            enough = False
+        elif not self._heating:
+            enough = surplus_w >= threshold
+        elif power_w is None:
+            enough = surplus_w >= threshold or (surplus_w > 0 and self._active_mode == mode)
+        else:
+            enough = surplus_w >= threshold or (surplus_w != 0 and surplus_w + power_w >= threshold)
+
+        if not (self._heating and self._active_mode == mode):
+            return enough
+        if enough:
+            self._surplus_low_since = None
+            return True
+        if self._surplus_low_since is None:
+            self._surplus_low_since = now
+        return (now - self._surplus_low_since).total_seconds() < SURPLUS_STOP_DELAY_MINUTES * 60
+
     # ------------------------------------------------------------------
     # Mode decision — priority order
     # ------------------------------------------------------------------
@@ -1410,18 +1532,12 @@ class DHWCoordinator(DataUpdateCoordinator):
         surplus_w: float | None,
         price_eur: float | None,
         present: bool | None,
+        power_w: float | None = None,
     ) -> tuple[str, float]:
         normal_temp = self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP)
 
         # 0. Handmatig aan
         if self._manual_heat:
-            # Leg starttemperatuur vast op eerste tick na activatie
-            if boiler_temp is not None and self._manual_heat_start_temp is None:
-                self._manual_heat_start_temp = boiler_temp
-            start_was_below = (
-                self._manual_heat_start_temp is not None
-                and self._manual_heat_start_temp < normal_temp - TEMP_HYSTERESIS
-            )
             reached_target = (
                 boiler_temp is not None
                 and boiler_temp >= normal_temp - TEMP_HYSTERESIS
@@ -1440,9 +1556,8 @@ class DHWCoordinator(DataUpdateCoordinator):
                     boiler_temp if boiler_temp is not None else -99,
                     normal_temp - TEMP_HYSTERESIS,
                 )
-            if (start_was_below and reached_target) or timed_out:
+            if reached_target or timed_out:
                 self._manual_heat = False
-                self._manual_heat_start_temp = None
                 self._manual_heat_since = None
             else:
                 return MODE_MANUAL, normal_temp
@@ -1453,9 +1568,11 @@ class DHWCoordinator(DataUpdateCoordinator):
             (now - self._last_pump_run).total_seconds() / 86400
             if self._last_pump_run else 999
         )
-        if idle_days >= anti_block_days:
-            if self._anti_block_start is None:
-                self._anti_block_start = now
+        # A started run is finished on its own clock: idle_days drops to 0 as soon
+        # as the pump is on, which used to leave the run open and skip the next one.
+        if self._anti_block_start is None and idle_days >= anti_block_days:
+            self._anti_block_start = now
+        if self._anti_block_start is not None:
             elapsed_min = (now - self._anti_block_start).total_seconds() / 60
             if elapsed_min < ANTI_BLOCK_RUN_MINUTES:
                 return MODE_ANTI_BLOCK, normal_temp
@@ -1528,15 +1645,17 @@ class DHWCoordinator(DataUpdateCoordinator):
 
         min_temp = self._opt(OPT_VACATION_MIN_TEMP, DEFAULT_VACATION_MIN_TEMP)
 
+        if not (self._heating and self._active_mode in (MODE_BOOST, MODE_SOLAR)):
+            self._surplus_low_since = None
+
         # 4. Boost — very large solar surplus; skip during vacation
         boost_threshold = self._opt(OPT_BOOST_THRESHOLD_W, DEFAULT_BOOST_THRESHOLD_W)
         boost_temp = self._opt(OPT_BOOST_TEMP, DEFAULT_BOOST_TEMP)
         if (
             self.boost_mode_enabled
             and not self._vacation_active
-            and surplus_w is not None
-            and surplus_w >= boost_threshold
             and self._wants_heat(boiler_temp, boost_temp, MODE_BOOST)
+            and self._surplus_available(MODE_BOOST, boost_threshold, surplus_w, power_w, now)
         ):
             return MODE_BOOST, boost_temp
 
@@ -1545,15 +1664,14 @@ class DHWCoordinator(DataUpdateCoordinator):
         solar_target = min_temp if self._vacation_active else normal_temp
         if (
             self.solar_mode_enabled
-            and surplus_w is not None
-            and surplus_w >= solar_threshold
             and self._wants_heat(boiler_temp, solar_target, MODE_SOLAR)
+            and self._surplus_available(MODE_SOLAR, solar_threshold, surplus_w, power_w, now)
         ):
             return MODE_SOLAR, solar_target
 
         # 6. Deadline-aware price + schedule (merged) — skip during vacation
         if self.price_mode_enabled and not self._vacation_active:
-            # Passing up tonight's cheap hours because tomorrow is sunny only pays
+            # Passing up tonight's cheap hours because the coming day is sunny only pays
             # off if that surplus will actually be used, so this requires solar
             # mode to be on. Predictive heating was dead for a long time — it read
             # a weather attribute Home Assistant had removed — and reviving it
@@ -1563,7 +1681,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 self._opt(OPT_PREDICTIVE_HEATING, DEFAULT_PREDICTIVE_HEATING)
                 and self.solar_mode_enabled
             )
-            skip_predictive = predictive and self._weather_forecast_tomorrow_sunny()
+            skip_predictive = predictive and self._sunny_ahead
             result = self._decide_price_schedule(
                 now, boiler_temp, normal_temp, skip_predictive, price_eur
             )
@@ -1725,16 +1843,19 @@ class DHWCoordinator(DataUpdateCoordinator):
 
         # Always update the displayed mode so sensors reflect reality immediately
         # (e.g. after a HA restart where the boiler was already heating).
-        prev_mode = self._active_mode
         self._active_mode = mode
-
-        # Anti-short-cycle: don't switch within MIN_CYCLE_MINUTES.
-        # Legionella and anti-block are safety/maintenance modes — never delay them.
-        if self._last_switch_time is not None and mode not in (MODE_ANTI_BLOCK, MODE_LEGIONELLA):
-            if (now - self._last_switch_time).total_seconds() / 60 < MIN_CYCLE_MINUTES:
-                return
+        prev_mode = self._applied_mode
 
         if should_heat != self._heating:
+            # Anti-short-cycle: don't switch the pump within MIN_CYCLE_MINUTES. A new
+            # target or mode while it keeps running is not a switch and goes through.
+            # Legionella and anti-block are safety/maintenance modes — never delay them.
+            if (
+                self._last_switch_time is not None
+                and mode not in (MODE_ANTI_BLOCK, MODE_LEGIONELLA)
+                and (now - self._last_switch_time).total_seconds() / 60 < MIN_CYCLE_MINUTES
+            ):
+                return
             self._heating = should_heat
             self._last_switch_time = now
 
@@ -1772,20 +1893,23 @@ class DHWCoordinator(DataUpdateCoordinator):
                 if prev_mode == MODE_ANTI_BLOCK:
                     self._last_pump_run = now
 
-        elif should_heat and mode != prev_mode:
-            # Mode changed while heating — update target temp and eheater state only
-            # when values actually change, to prevent rapid service calls on sensor flapping.
-            if desired_temp != self._last_set_temp:
+        elif should_heat:
+            # Still heating: pass on a new target, also within the same mode (preheat
+            # → shower temperature). Compared with what was asked for, not with the
+            # value clamped to the boiler's range, which would resend it every minute.
+            if desired_temp != self._session_target_temp:
                 await self._set_target_temp(desired_temp)
                 self._session_target_temp = desired_temp
-            if mode == MODE_BOOST:
+            if mode == MODE_BOOST and prev_mode != MODE_BOOST:
                 await self._set_eheater(True, desired_temp)
-            elif prev_mode == MODE_BOOST:
+            elif prev_mode == MODE_BOOST and mode != MODE_BOOST:
                 await self._set_eheater(False)
 
         # After boost: restore normal temp
         if prev_mode == MODE_BOOST and mode == MODE_IDLE:
             await self._set_target_temp(self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP))
+
+        self._applied_mode = mode
 
         if self._heating:
             self._last_pump_run = now
@@ -1821,7 +1945,6 @@ class DHWCoordinator(DataUpdateCoordinator):
                 await self.hass.services.async_call(
                     domain, "set_value", {"entity_id": entity_id, "value": temp}, blocking=True
                 )
-            self._last_set_temp = temp
         except Exception as err:
             _LOGGER.warning("DHW: kon doeltemperatuur niet instellen op %s: %s", entity_id, err)
 

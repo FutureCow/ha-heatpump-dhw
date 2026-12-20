@@ -44,10 +44,8 @@ OPT_BOOST_MODE_ENABLED = "boost_mode_enabled"
 OPT_LEGIONELLA_MODE_ENABLED = "legionella_mode_enabled"
 OPT_TANK_VOLUME_L = "tank_volume_l"
 OPT_ANTI_BLOCK_DAYS = "anti_block_days"
-OPT_PREDICTIVE_HEATING = "predictive_heating"  # skip price-mode if tomorrow is sunny
+OPT_PREDICTIVE_HEATING = "predictive_heating"  # skip price-mode if the coming day is sunny
 OPT_VACATION_ABSENCE_HOURS = "vacation_absence_hours"
-OPT_CHEAP_HOURS = "cheap_hours"
-OPT_PRICE_WINDOW_HOURS = "price_window_hours"
 OPT_TANK_LOSS_RATE = "tank_loss_rate"
 OPT_PRICE_MODE_CONSECUTIVE = "price_mode_consecutive"
 OPT_BOILER_SETPOINT_OFFSET = "boiler_setpoint_offset"
@@ -70,8 +68,6 @@ DEFAULT_TANK_VOLUME_L = 200.0
 DEFAULT_ANTI_BLOCK_DAYS = 3
 DEFAULT_PREDICTIVE_HEATING = True
 DEFAULT_VACATION_ABSENCE_HOURS = 24
-DEFAULT_CHEAP_HOURS = 2
-DEFAULT_PRICE_WINDOW_HOURS = 24
 DEFAULT_TANK_LOSS_RATE = 0.5
 DEFAULT_AMBIENT_TEMP = 18.0  # assumed ambient (°C) when no outside sensor available
 DEFAULT_PRICE_MODE_CONSECUTIVE = False
@@ -114,6 +110,14 @@ UPDATE_INTERVAL = 60
 # of those — a 0,1 kWh ceiling rejected real consumption. A reset lands two
 # orders of magnitude higher (194 kWh), so there is no borderline case.
 MAX_METER_DELTA_KWH = 2.0
+
+# A meter this much below its last reading has restarted or was replaced. Lower
+# for METER_RESET_CONFIRM_MINUTES on end means replaced; see _usable_meter.
+METER_DIP_TOLERANCE_KWH = 0.1
+METER_RESET_CONFIRM_MINUTES = 30
+
+# How long a solar or boost session carries on without enough surplus
+SURPLUS_STOP_DELAY_MINUTES = 10
 
 # Minimum minutes between switching the heatpump on/off to avoid short cycling
 MIN_CYCLE_MINUTES = 5

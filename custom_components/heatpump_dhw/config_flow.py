@@ -39,9 +39,7 @@ from .const import (
     DEFAULT_ANTI_BLOCK_DAYS,
     DEFAULT_BOILER_SETPOINT_OFFSET,
     DEFAULT_BOOST_TEMP,
-    DEFAULT_CHEAP_HOURS,
     DEFAULT_PRICE_MODE_CONSECUTIVE,
-    DEFAULT_PRICE_WINDOW_HOURS,
     DEFAULT_TANK_LOSS_RATE,
     DEFAULT_BOOST_THRESHOLD_W,
     DEFAULT_LEGIONELLA_DAY,
@@ -63,9 +61,7 @@ from .const import (
     OPT_LEGIONELLA_HOUR,
     OPT_LEGIONELLA_TEMP,
     OPT_NORMAL_TEMP,
-    OPT_CHEAP_HOURS,
     OPT_PRICE_MODE_CONSECUTIVE,
-    OPT_PRICE_WINDOW_HOURS,
     OPT_TANK_LOSS_RATE,
     OPT_PREDICTIVE_HEATING,
     OPT_PRICE_THRESHOLD_EUR,
@@ -78,6 +74,13 @@ from .const import (
 _SENSOR = EntitySelectorConfig(domain="sensor")
 _SWITCH = EntitySelectorConfig(domain=["switch", "input_boolean"])
 _NUMBER = EntitySelectorConfig(domain=["number", "input_number"])
+# Sensors that can be changed, or cleared, in the options after setup
+_OPTION_SENSORS = (
+    CONF_PRICE_FORECAST_SENSOR,
+    CONF_DYNAMIC_PRICE_SENSOR,
+    CONF_ENERGY_METER_SENSOR,
+    CONF_AMBIENT_TEMP_SENSOR,
+)
 _ANY = EntitySelectorConfig(domain=["sensor", "number", "input_number", "binary_sensor", "person", "device_tracker"])
 
 
@@ -206,27 +209,19 @@ class DHWOptionsFlow(OptionsFlow):
     async def async_step_thresholds(self, user_input=None):
         """Thresholds and temperature settings."""
         if user_input is not None:
-            new_options = {**self._config_entry.options, **user_input}
+            # The form leaves out a field that was cleared. Store None for it, or the
+            # old sensor from the options or from the initial setup stays in use.
+            cleared = {key: None for key in _OPTION_SENSORS if key not in user_input}
+            new_options = {**self._config_entry.options, **cleared, **user_input}
             return self.async_create_entry(title="", data=new_options)
 
         current = {**self._config_entry.data, **self._config_entry.options}
         sensor_fields = {
             vol.Optional(
-                CONF_PRICE_FORECAST_SENSOR,
-                description={"suggested_value": current.get(CONF_PRICE_FORECAST_SENSOR, "")},
-            ): EntitySelector(_SENSOR),
-            vol.Optional(
-                CONF_DYNAMIC_PRICE_SENSOR,
-                description={"suggested_value": current.get(CONF_DYNAMIC_PRICE_SENSOR, "")},
-            ): EntitySelector(_SENSOR),
-            vol.Optional(
-                CONF_ENERGY_METER_SENSOR,
-                description={"suggested_value": current.get(CONF_ENERGY_METER_SENSOR, "")},
-            ): EntitySelector(_SENSOR),
-            vol.Optional(
-                CONF_AMBIENT_TEMP_SENSOR,
-                description={"suggested_value": current.get(CONF_AMBIENT_TEMP_SENSOR, "")},
-            ): EntitySelector(_SENSOR),
+                key,
+                description={"suggested_value": current[key]} if current.get(key) else None,
+            ): EntitySelector(_SENSOR)
+            for key in _OPTION_SENSORS
         }
         schema = vol.Schema({**sensor_fields, **_defaults_fields(current)})
         return self.async_show_form(step_id="thresholds", data_schema=schema)
@@ -292,12 +287,6 @@ def _defaults_fields(current: dict | None = None, show_legionella_details: bool 
             ),
             vol.Optional(OPT_PRICE_THRESHOLD_EUR, default=_n(OPT_PRICE_THRESHOLD_EUR, DEFAULT_PRICE_THRESHOLD_EUR)): NumberSelector(
                 NumberSelectorConfig(min=0, max=1, step=0.01, unit_of_measurement="€/kWh", mode=NumberSelectorMode.BOX)
-            ),
-            vol.Optional(OPT_CHEAP_HOURS, default=_n(OPT_CHEAP_HOURS, DEFAULT_CHEAP_HOURS)): NumberSelector(
-                NumberSelectorConfig(min=1, max=12, step=1, unit_of_measurement="uur", mode=NumberSelectorMode.BOX)
-            ),
-            vol.Optional(OPT_PRICE_WINDOW_HOURS, default=_n(OPT_PRICE_WINDOW_HOURS, DEFAULT_PRICE_WINDOW_HOURS)): NumberSelector(
-                NumberSelectorConfig(min=0, max=48, step=1, unit_of_measurement="uur", mode=NumberSelectorMode.BOX)
             ),
             vol.Optional(OPT_PRICE_MODE_CONSECUTIVE, default=_n(OPT_PRICE_MODE_CONSECUTIVE, DEFAULT_PRICE_MODE_CONSECUTIVE)): BooleanSelector(),
             vol.Optional(OPT_TANK_LOSS_RATE, default=_n(OPT_TANK_LOSS_RATE, DEFAULT_TANK_LOSS_RATE)): NumberSelector(

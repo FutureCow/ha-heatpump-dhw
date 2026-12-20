@@ -100,7 +100,7 @@ Gebruik hiervoor `sensor.zonneplan_current_electricity_tariff`.
 
 **Generieke fallback** — als geen van de bovenstaande formaten herkend wordt, scant de integratie automatisch alle list-attributen op bekende veld-namen (`start`, `time`, `datetime`, `startsAt`, `hour` voor tijd; `price`, `value`, `total`, `amount` voor prijs). Werkt met vrijwel elke energieprijs-sensor.
 
-Als er geen voorspelling beschikbaar is, valt de prijsmodus terug op de gewone drempelwaarde (huidige prijs ≤ maximum prijs).
+Als er geen voorspelling beschikbaar is, verwarmt de prijsmodus alleen nog voor de douche-schema's, kort voor het tijdstip.
 
 ### Optionele sensoren
 
@@ -126,7 +126,7 @@ De integratie wordt ingesteld via een UI wizard met 5 stappen:
 5. **Drempelwaarden** — overschot drempel, prijsdrempel, temperaturen
 
 Na installatie zijn alle instellingen aanpasbaar via **Instellingen → Integraties → Heat Pump DHW → Configureren**:
-- **Drempelwaarden & temperaturen** — alle drempelwaarden, temperaturen én sensoren (prijsvoorspelling, huidige prijs)
+- **Drempelwaarden & temperaturen** — alle drempelwaarden, temperaturen én sensoren (prijsvoorspelling, huidige prijs, energiemeter, temperatuur opstellingsruimte). Een leeggemaakte sensor wordt niet meer gebruikt
 - **Douche schema's** — tot 3 douche-momenten met tijd, dagen en temperatuur
 
 ## Dashboard card
@@ -227,14 +227,14 @@ Alle onderstaande opties zijn instelbaar via **Instellingen → Integraties → 
 | Boost modus | aan | Activeert boost (hoger setpoint / e-heater) bij groot overschot |
 | Overschot voor boost (W) | `2000` | Overschotdrempel voor boost modus |
 
+> **Niet pendelen:** de warmtepomp verbruikt zelf een deel van het overschot. Met een vermogenssensor telt de integratie dat verbruik erbij op, anders zou een sessie zichzelf meteen uitschakelen. Is er 10 minuten lang te weinig overschot, dan stopt de sessie. Kies een drempel die minstens zo hoog is als het verbruik van de warmtepomp.
+
 ### Dynamische prijsmodus
 
 | Instelling | Standaard | Beschrijving |
 |-----------|-----------|-------------|
 | Dynamische prijs modus | aan | Verwarmt in de goedkoopste uren |
-| Maximale prijs (€/kWh) | `0.08` | Bovengrens: verwarmt alleen als prijs ≤ deze waarde (fallback zonder forecast) |
-| Uren prijsmodus fallback | `2` | Aantal goedkoopste uren als de verwarmingssnelheid nog niet geleerd is (`0` = automatisch op basis van geleerde snelheid) |
-| Prijsvenster douche schema (uur) | `24` | Hoe ver vooruit de forecast doorzocht wordt voor douche-planning (`0` = volledige beschikbare forecast) |
+| Maximale prijs (€/kWh) | `0` | Bovengrens: boven deze prijs start de prijsmodus niet, behalve als de douche anders koud wordt (`0` = geen grens) |
 | Prijsmodus: goedkoopste aaneengesloten blok | uit | Als aan: verwarmt in het goedkoopste aaneengesloten blok in plaats van losse goedkoopste uren |
 
 > **Slot-resolutie:** De prijsmodus ondersteunt automatisch 15-, 30- en 60-minuut prijsresolutie. De resolutie wordt per forecast automatisch herkend — geen configuratie nodig. Bij slots korter dan een uur telt elke extra start van de warmtepomp mee als kosten, zodat hij niet pendelt voor een fractie van een cent.
@@ -268,7 +268,7 @@ Alle onderstaande opties zijn instelbaar via **Instellingen → Integraties → 
 | Warmteverlies tank (°C/u) | `0.5` | Startwaarde voor warmteverlies; wordt automatisch bijgeleerd uit metingen |
 | Tankvolume (L) | `200` | Gebruikt voor COP-berekening |
 | Anti-blokkeer interval (dagen) | `3` | Maximaal aantal dagen zonder verwarming voordat een verplichte korte run plaatsvindt |
-| Voorspellend verwarmen | aan | Slaat prijsmodus over als morgen veel zon verwacht wordt (zodat de boiler daarna op zonne-energie wordt verwarmd) |
+| Voorspellend verwarmen | aan | Slaat prijsmodus over als er de komende dag veel zon verwacht wordt: tot 12:00 telt vandaag, daarna morgen. Werkt alleen met de zonne-energie modus aan (zodat de boiler daarna op zonne-energie wordt verwarmd) |
 
 ### Vakantie modus
 

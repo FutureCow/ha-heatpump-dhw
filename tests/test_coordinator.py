@@ -1,0 +1,282 @@
+"""One test per way the controller has misbehaved, or could."""
+import asyncio
+
+from conftest import CURVE
+
+
+def simulate(r, minutes, temp, each=lambda: None):
+    """Run the tank forward: it heats along CURVE while the pump is on. Returns (starts, temp)."""
+    starts, was_on = 0, r.on
+    for _ in range(minutes):
+        each()
+        r.set(temp=round(temp, 1))
+        r.tick()
+        starts += r.on and not was_on
+        was_on = r.on
+        temp += CURVE[int(temp // 5) * 5] / 60 if r.on else -0.005
+    return starts, temp
+
+
+# 1. Emergency heating
+
+def test_emergency_session_runs_on_until_the_shower_temperature(rig):
+    r = rig(38, hour=12, showers=[("17:00", 50)])
+    r.prices(lambda h: 0.3 + 0.01 * (16 - h) if h < 17 else 0.5)
+    temp = 38.0
+    while not r.on:
+        _, temp = simulate(r, 1, temp)
+    while r.on:
+        _, temp = simulate(r, 1, temp)
+    assert temp >= 48.9
+
+
+# 2. Restart during a session
+
+def running_price_session(rig):
+    r = rig(48)
+    r.prices(lambda h: 0.3)
+    r.tick(20)
+    r.set(temp=52.5)
+    r.tick(2)
+    assert r.on and r.c.active_mode == "price"
+    return r
+
+
+def test_price_session_survives_a_restart(rig):
+    r = running_price_session(rig)
+    started = r.c._session_start
+    r.restart()
+    r.tick(10)
+    assert r.on and r.c.active_mode == "price"
+    assert r.c._session_start == started
+
+
+def test_price_session_survives_a_restart_while_the_boiler_is_still_offline(rig):
+    r = running_price_session(rig)
+    r.restart()
+    r.set(switch="unavailable", temp="unavailable")
+    r.tick(2)
+    r.set(switch="on", temp=52.5)
+    r.tick(10)
+    assert r.on and r.c.active_mode == "price"
+
+
+def test_session_is_dropped_when_the_pump_turns_out_to_be_off_after_a_restart(rig):
+    r = running_price_session(rig)
+    r.set(switch="off")
+    r.restart()
+    r.tick(10)
+    assert not r.on and r.c.active_mode == "idle"
+
+
+def test_manual_heating_survives_a_restart(rig):
+    r = rig(45)
+    r.c.manual_heat_enabled = True
+    r.tick(2)
+    r.restart()
+    r.tick(10)
+    assert r.on and r.c.active_mode == "manual"
+
+
+def test_coordinator_that_was_shut_down_no_longer_writes_storage(rig):
+    r = rig(54)
+    r.tick()
+    old = r.c
+    asyncio.run(old.async_shutdown())
+    assert old.base_shutdown
+    r.hass.stored = {"written_by": "new coordinator"}
+    asyncio.run(old._save_state())
+    assert r.hass.stored == {"written_by": "new coordinator"}
+
+
+# 3. Energy meter that restarts
+
+def with_totals(rig):
+    r = rig(54)
+    r.hass.stored.update(month_start_meter=70.0, year_start_meter=10.0, monthly_kwh=30.0, yearly_kwh=90.0)
+    r.restart()
+    data = r.tick()
+    assert (data["monthly_kwh"], data["yearly_kwh"]) == (30, 90)
+    return r
+
+
+def test_totals_hold_while_the_meter_briefly_reports_zero(rig):
+    r = with_totals(rig)
+    r.set(meter=0)
+    data = r.tick()
+    assert (data["monthly_kwh"], data["yearly_kwh"]) == (30, 90)
+    r.set(meter=100.5)
+    data = r.tick()
+    assert (data["monthly_kwh"], data["yearly_kwh"]) == (30.5, 90.5)
+
+
+def test_totals_hold_when_the_meter_reports_zero_right_after_a_restart(rig):
+    r = with_totals(rig)
+    r.set(meter=0)
+    r.restart()
+    data = r.tick()
+    assert (data["monthly_kwh"], data["yearly_kwh"]) == (30, 90)
+
+
+def test_new_year_while_the_meter_reports_zero(rig, clock):
+    r = with_totals(rig)
+    clock[0] = clock[0].replace(month=12, day=31, hour=23, minute=59)
+    r.tick()
+    r.set(meter=0)
+    r.tick()
+    r.set(meter=100.2)
+    data = r.tick()
+    assert (data["monthly_kwh"], data["yearly_kwh"]) == (0.2, 0.2)
+
+
+def test_replaced_meter_counts_on_from_the_old_totals(rig):
+    r = with_totals(rig)
+    r.set(meter=0)
+    r.tick(40)
+    r.set(meter=1)
+    data = r.tick(40)
+    assert (data["monthly_kwh"], data["yearly_kwh"]) == (30, 90)
+    r.set(meter=1.5)
+    data = r.tick()
+    assert (data["monthly_kwh"], data["yearly_kwh"]) == (30.5, 90.5)
+
+
+# 4. Solar mode
+
+def sun(r, available):
+    """Surplus as the grid meter sees it: never below zero, less what the pump draws itself."""
+    def each():
+        draw = 500 if r.on else 0
+        r.set(surplus=max(0, available() - draw), power=draw)
+    return each
+
+
+def test_solar_mode_does_not_switch_itself_off(rig):
+    r = rig(40, solar=True, price=False)
+    starts, _ = simulate(r, 120, 40.0, sun(r, lambda: 700))
+    assert starts == 1 and r.on
+
+
+def test_solar_mode_rides_out_a_short_cloud(rig):
+    r = rig(40, solar=True, price=False)
+    simulate(r, 20, 40.0, sun(r, lambda: 900))
+    starts, _ = simulate(r, 5, 42.0, sun(r, lambda: 0))
+    assert starts == 0 and r.on
+
+
+def test_solar_mode_stops_when_the_sun_is_gone(rig):
+    r = rig(40, solar=True, price=False)
+    simulate(r, 20, 40.0, sun(r, lambda: 900))
+    simulate(r, 15, 42.0, sun(r, lambda: 0))
+    assert not r.on
+
+
+def test_solar_mode_does_not_start_below_the_threshold(rig):
+    r = rig(40, solar=True, price=False)
+    simulate(r, 20, 40.0, sun(r, lambda: 450))
+    assert not r.on
+
+
+# 5. Manual heating
+
+def test_manual_heating_ends_when_the_tank_is_already_warm(rig):
+    r = rig(54.5)
+    r.c.manual_heat_enabled = True
+    r.tick(10)
+    assert not r.c.manual_heat_enabled and not r.on
+
+
+def test_manual_heating_runs_until_the_tank_is_warm(rig):
+    r = rig(45, price=False)
+    r.c.manual_heat_enabled = True
+    r.tick(10)
+    assert r.on
+    r.set(temp=54)
+    r.tick(2)
+    assert not r.c.manual_heat_enabled and not r.on
+
+
+# 6. Anti-block run
+
+def test_anti_block_runs_every_time(rig):
+    r = rig(56)
+    minutes = []
+    for _ in range(4):
+        r.skip(days=4)
+        count = 0
+        for _ in range(15):
+            r.tick()
+            count += r.on
+        minutes.append(count)
+    assert minutes == [5, 5, 5, 5]
+
+
+# 7. Predictive heating
+
+def day(date, condition):
+    return {"datetime": f"2026-12-{date}T00:00:00+01:00", "condition": condition}
+
+
+def test_after_midnight_the_coming_day_counts(rig):
+    r = rig(54, hour=2)
+    r.weather = [day(20, "sunny"), day(21, "rainy")]
+    r.tick()
+    assert r.c._sunny_ahead
+
+
+def test_in_the_evening_tomorrow_counts(rig):
+    r = rig(54, hour=20)
+    r.weather = [day(20, "sunny"), day(21, "rainy")]
+    r.tick()
+    assert not r.c._sunny_ahead
+
+
+def test_forecast_day_is_read_in_local_time(rig):
+    r = rig(54, hour=2)
+    r.weather = [
+        {"datetime": "2026-12-19T23:00:00+00:00", "condition": "sunny"},
+        {"datetime": "2026-12-20T23:00:00+00:00", "condition": "rainy"},
+    ]
+    r.tick()
+    assert r.c._sunny_ahead
+
+
+# 8. Setpoint and mode changes during a session
+
+def test_setpoint_follows_a_new_target_in_the_same_mode(rig):
+    r = rig(30, showers=[("13:30", 50)])
+    r.prices(lambda h: 0.3 if h < 14 else 0.5)
+    r.tick(20)
+    assert r.setpoints == [40]
+    r.set(temp=37)
+    r.tick(60)
+    assert r.setpoints == [40, 50]
+
+
+def test_clamped_setpoint_is_not_sent_every_minute(rig):
+    r = rig(30, showers=[("13:30", 50)])
+    r.sensors["setpoint"].attributes["min"] = 55
+    r.prices(lambda h: 0.3 if h < 14 else 0.5)
+    r.tick(20)
+    assert r.setpoints == [55]
+
+
+def test_mode_change_right_after_the_start_reaches_the_boiler(rig):
+    r = rig(40, price=False, solar=True, boost=True)
+    r.set(surplus=5000)
+    r.tick(2)
+    assert r.sensors["eheater"].state == "on" and r.setpoints[-1] == 65
+    r.c.boost_mode_enabled = False
+    r.tick()
+    assert r.c.active_mode == "solar"
+    assert r.sensors["eheater"].state == "off" and r.setpoints[-1] == 55
+
+
+def test_normal_setpoint_is_restored_when_boost_ends_right_after_the_start(rig):
+    r = rig(57, price=False, boost=True)
+    r.set(surplus=5000)
+    r.tick(2)
+    assert r.on and r.setpoints[-1] == 65
+    r.c.boost_mode_enabled = False
+    r.tick(10)
+    assert not r.on and r.setpoints[-1] == 55

@@ -173,5 +173,6 @@ class DHWNumber(DHWEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         new_options = {**self.coordinator.entry.options, self.entity_description.options_key: value}
+        # The update listener reloads the entry; refreshing this coordinator as well
+        # would have it control the boiler next to its successor.
         self.hass.config_entries.async_update_entry(self.coordinator.entry, options=new_options)
-        await self.coordinator.async_request_refresh()
