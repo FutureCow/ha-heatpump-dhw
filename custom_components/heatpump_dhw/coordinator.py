@@ -211,10 +211,14 @@ class DHWCoordinator(DataUpdateCoordinator):
         # _session_rise_seen: nothing left to measure in the current session.
         self._lag_samples: list[float] = []
         self._session_rise_seen: bool = True
-        # The lag is cold water drawn in below the sensor. _mixed_at: when and at
-        # what temperature the pump last left the tank stirred, None once water
-        # may have been drawn off since. _session_mixed: this session's heat has
-        # reached the sensor, or there was no cold water to begin with.
+        # The lag is cold water below the sensor. _cold_from: since when and from
+        # what temperature the sensor waits for this session's heat, None once it
+        # arrived; see _watch_for_heat.
+        self._cold_from: tuple[datetime, float] | None = None
+        # _mixed_at: when and at what temperature the pump last left the tank
+        # stirred, None once water may have been drawn off since. _session_mixed:
+        # it would do so now, as this session's heat has reached the sensor, or the
+        # tank was stirred to begin with and nothing has been drawn off yet.
         self._mixed_at: tuple[datetime, float] | None = None
         self._session_mixed: bool = False
         self._heat_rate_by_temp: dict[int, list[float]] = {}  # bucket floor °C -> rate samples
@@ -302,9 +306,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             self._loss_samples = []
         self._heat_rate_samples = stored.get("heat_rate_samples", [])
         self._lag_samples = stored.get("startup_lag_samples", [])
-        mixed_since = self._stored_time(stored, "mixed_since")
-        mixed_temp = stored.get("mixed_temp")
-        self._mixed_at = (mixed_since, mixed_temp) if mixed_since and mixed_temp is not None else None
+        self._mixed_at = self._stored_reading(stored, "mixed")
         raw_curve = stored.get("heat_rate_by_temp", {})
         # Bucket keys are floats, so they persist as str(25.0) == "25.0" — int()
         # raises ValueError on that, which async_setup_entry turns into a permanent
@@ -373,6 +375,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             # Missing for a session started before the lag was learned: not measured.
             self._session_rise_seen = stored.get("session_rise_seen", True)
             self._session_mixed = stored.get("session_mixed", False)
+            self._cold_from = self._stored_reading(stored, "session_cold")
 
         opts = self.entry.options
         self.solar_mode_enabled = stored.get("solar_mode_enabled", opts.get(OPT_SOLAR_MODE_ENABLED, True))
@@ -388,6 +391,12 @@ class DHWCoordinator(DataUpdateCoordinator):
     def _stored_time(stored: dict, key: str) -> datetime | None:
         raw = stored.get(key)
         return datetime.fromisoformat(raw) if raw else None
+
+    @classmethod
+    def _stored_reading(cls, stored: dict, name: str) -> tuple[datetime, float] | None:
+        """A temperature and when it was read, saved as <name>_since and <name>_temp."""
+        since, temp = cls._stored_time(stored, f"{name}_since"), stored.get(f"{name}_temp")
+        return (since, temp) if since and temp is not None else None
 
     async def async_shutdown(self) -> None:
         await super().async_shutdown()
@@ -457,6 +466,8 @@ class DHWCoordinator(DataUpdateCoordinator):
                 "emergency_shower": self._emergency_shower.isoformat() if self._emergency_shower else None,
                 "session_rise_seen": self._session_rise_seen,
                 "session_mixed": self._session_mixed,
+                "session_cold_since": self._cold_from[0].isoformat() if self._cold_from else None,
+                "session_cold_temp": self._cold_from[1] if self._cold_from else None,
                 "mixed_since": self._mixed_at[0].isoformat() if self._mixed_at else None,
                 "mixed_temp": self._mixed_at[1] if self._mixed_at else None,
                 "vacation_active": self._vacation_active,
@@ -776,14 +787,15 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._session_target_temp = target_temp
         self._thermal_ref_temp = boiler_temp
         self._draw_off = False
+        self._cold_from = (now, boiler_temp) if boiler_temp is not None else None
         # Water the pump has just stirred moves the sensor within minutes: no
         # start-up time to plan for, and none to learn from.
         self._session_mixed = self._mixed_at is not None
         self._session_rise_seen = self._session_mixed
 
     def _remember_stirred_tank(self, now: datetime, boiler_temp: float | None) -> None:
-        """At a stop: whether this session's heat reached the sensor, with no water drawn off."""
-        stirred = self._session_mixed and not self._draw_off and boiler_temp is not None
+        """At a stop: whether this session leaves the tank stirred, and at what temperature."""
+        stirred = self._session_mixed and boiler_temp is not None
         self._mixed_at = (now, boiler_temp) if stirred else None
 
     def _watch_for_draw_off(
@@ -1038,10 +1050,11 @@ class DHWCoordinator(DataUpdateCoordinator):
         up to 2.6 times as long as planned and a shower could end up too cold.
         A running session only has what is left of it, and none once it rose.
 
-        Without water drawn off since the pump last stirred the tank there is no
-        cold water to heat first, and a start shows within minutes. Counting the
-        lag there too made a stop followed by a restart look cheaper than the
-        plan the pump had just stopped for, so it went back on five minutes later.
+        Just after a stop the tank is still stirred and a start shows within
+        minutes. Counting the lag there too made a stop followed by a restart look
+        cheaper than the plan the pump had just stopped for, so it went back on five
+        minutes later. So the lag only counts once water has been drawn off; that
+        hours of standing still bring part of it back is not planned for yet.
         """
         if not self._lag_samples:
             return 0.0
@@ -1052,23 +1065,36 @@ class DHWCoordinator(DataUpdateCoordinator):
             return 0.0
         return max(0.0, lag - (now - self._session_start).total_seconds() / 60)
 
-    def _watch_for_first_rise(self, boiler_temp: float, now: datetime) -> None:
-        """Learn the start-up lag: minutes from pump-on until the sensor moves."""
-        if self._session_rise_seen or self._session_start is None:
-            return
-        elapsed = (now - self._session_start).total_seconds() / 60
-        start_temp = self._session_start_temp
-        if start_temp is None or self._draw_off or elapsed > STARTUP_LAG_MAX_MINUTES:
-            # Water drawn off, no start reading or no rise at all: this session
-            # says nothing about the lag.
+    def _watch_for_heat(self, boiler_temp: float, now: datetime) -> None:
+        """Follow when this session's heat reaches the sensor, from the start and after a draw-off.
+
+        Until the reading has risen STARTUP_LAG_RISE_C the pump is heating the cold
+        water below the sensor. A draw-off puts it there, but so do hours of standing
+        still: after 2.5 to 23 hours the reading took 17 to 57 minutes to rise. A
+        first rise without a draw-off on the way is what the start-up lag is learned
+        from.
+        """
+        if self._draw_off:
+            self._cold_from = (now, boiler_temp)
+            self._session_mixed = False
             self._session_rise_seen = True
             return
-        if boiler_temp >= start_temp + STARTUP_LAG_RISE_C:
-            self._session_rise_seen = True
+        if self._cold_from is None:
+            return
+        since, cold_temp = self._cold_from
+        elapsed = (now - since).total_seconds() / 60
+        if boiler_temp >= cold_temp + STARTUP_LAG_RISE_C:
+            self._cold_from = None
             self._session_mixed = True
-            self._lag_samples.append(round(elapsed, 1))
-            if len(self._lag_samples) > HEAT_UP_SAMPLE_SIZE:
-                self._lag_samples.pop(0)
+            if not self._session_rise_seen:
+                self._session_rise_seen = True
+                self._lag_samples.append(round(elapsed, 1))
+                del self._lag_samples[:-HEAT_UP_SAMPLE_SIZE]
+        elif elapsed > STARTUP_LAG_MAX_MINUTES:
+            # No start-up time takes this long: from here on it is a pump that does
+            # not warm the tank, and the COP has to show that.
+            self._cold_from = None
+            self._session_rise_seen = True
 
     def _heat_up_minutes(self, boiler_temp: float | None, target_temp: float) -> float:
         """Minutes needed to reach target_temp from the current tank temperature.
@@ -2295,8 +2321,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         # a sensor dropout is still counted once the sensor is back.
         if boiler_temp is not None:
             rise = self._counted_rise(boiler_temp)
-            self._watch_for_first_rise(boiler_temp, now)
-            if self._draw_off or not self._session_rise_seen:
+            self._watch_for_heat(boiler_temp, now)
+            if self._cold_from is not None:
                 # Heat the sensor cannot see is kept out of the COP on both sides:
                 # heat delivered while water is drawn off leaves with that water,
                 # and in the start-up time it goes into the cold water below the

@@ -534,6 +534,28 @@ def test_a_start_on_a_tank_just_heated_teaches_no_start_up_time(rig):
     assert r.on and min(r.c._lag_samples) > 50
 
 
+def test_a_shower_in_the_start_up_time_teaches_no_start_up_time(rig):
+    """The pump had been heating for half an hour when that cold water came in."""
+    r = rig(50, price=False)
+    r.c.manual_heat_enabled = True
+    simulate(r, 30, 50.0, lag=60)
+    simulate(r, 60, 45.0, lag=20)
+    assert r.on and not r.c._lag_samples
+
+
+def test_a_shower_late_in_a_session_leaves_cold_water_in_the_tank(rig):
+    """The first 0.1 °C up after a shower counted as a stirred tank, with the cold water
+    still at the bottom: the next plan then left out the start-up time."""
+    r = with_lag(rig, 55, 45, hour=2, price=False)
+    r.c.manual_heat_enabled = True
+    _, temp = simulate(r, 125, 45.0, lag=55)
+    simulate(r, 10, temp - 7, lag=60)
+    simulate(r, 1, temp - 6.9)
+    r.c.manual_heat_enabled = False
+    r.tick()
+    assert not r.on and r.c._startup_lag_minutes(CLOCK[0], running=False) > 50
+
+
 # 20. Summer time: on 28 March 2027 the clock jumps from 02:00 to 03:00
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
@@ -557,13 +579,15 @@ def test_shower_warning_across_the_switch_to_summer_time(rig, clock):
 
 # 21. COP: only heat the tank sensor can see counts
 
-def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0):
+def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0, restart_at=None, shower_at=None):
     """Manual run to 54 °C with the plug metering the pump. Returns the session COP after every minute.
 
     The pump draws 360 W while the sensor sits still for `lag` minutes (it heats
     the cold water below the sensor first), then 450 W while the sensor rises
     0.1 °C a minute. With steps the meter reports in 0.1 kWh steps like the plug,
-    which still had `unreported` kWh from before the start to report.
+    which still had `unreported` kWh from before the start to report. Home Assistant
+    restarts after `restart_at` minutes of heating; a shower after `shower_at` minutes
+    takes 5 °C off and brings the lag back.
     """
     r.c.manual_heat_enabled = True
     meter, shown = 100.0 + unreported, 100.0
@@ -572,14 +596,25 @@ def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0):
         watts = 2
         if r.on:
             on_for += 1
+            if on_for == shower_at:
+                temp, lag = temp - 5, on_for + lag
             watts = 360 if on_for <= lag else 450
             meter += watts / 60_000
             temp += 0.1 if on_for > lag else 0.0
         if not steps or meter - shown >= 0.1:
             shown = meter
         r.set(temp=round(temp, 1), power=watts, meter=round(shown, 4))
+        if r.on and on_for == restart_at:
+            r.restart()
         seen.append(r.tick()["session_cop"])
     return seen
+
+
+def stood_still(r):
+    """The tank nine hours after a stop at 47 °C, with nothing drawn off since."""
+    r.hass.stored.update(mixed_since=(CLOCK[0] - timedelta(hours=9)).isoformat(), mixed_temp=47.0)
+    r.restart()
+    return r
 
 
 def test_start_up_time_leaves_the_cop_as_it_is(rig):
@@ -589,6 +624,36 @@ def test_start_up_time_leaves_the_cop_as_it_is(rig):
     straight = metered_run(rig(45, price=False), lag=0)[-1]
     lagging = metered_run(rig(45, price=False), lag=60)[-1]
     assert straight and lagging == pytest.approx(straight, abs=0.01)
+
+
+def test_start_up_time_after_hours_of_standing_still_leaves_the_cop_as_it_is(rig):
+    """Cold water collects below the sensor without a draw-off too: after 2.5 to 23 hours
+    of standing still the reading took 17 to 57 minutes to rise. Those minutes counted,
+    and put the session of 19 December 23:00 at a COP of 1.18."""
+    straight = metered_run(stood_still(rig(45, price=False)), lag=0)[-1]
+    lagging = metered_run(stood_still(rig(45, price=False)), lag=57)[-1]
+    assert straight and lagging == pytest.approx(straight, abs=0.01)
+
+
+def test_a_shower_during_a_session_leaves_the_cop_as_it_is(rig):
+    """The heat of those minutes leaves with the hot water, and the cold water that takes
+    its place has to be heated before the sensor moves again."""
+    straight = metered_run(rig(45, price=False), lag=30)[-1]
+    showered = metered_run(rig(45, price=False), lag=30, shower_at=70)[-1]
+    assert straight and showered == pytest.approx(straight, abs=0.05)
+
+
+def test_a_restart_in_the_start_up_time_leaves_the_cop_as_it_is(rig):
+    straight = metered_run(rig(45, price=False), lag=60)[-1]
+    restarted = metered_run(rig(45, price=False), lag=60, restart_at=20)[-1]
+    assert straight and restarted == pytest.approx(straight, abs=0.02)
+
+
+def test_hours_of_heating_without_any_rise_show_in_the_cop(rig):
+    """Start-up time takes three hours at most. A pump that runs on without warming the
+    tank has a fault, and that must not stay out of the COP as well."""
+    cop = metered_run(rig(45, price=False), lag=300)[-1]
+    assert cop is not None and cop < 1
 
 
 def test_session_cop_waits_until_it_means_something(rig):
@@ -644,6 +709,19 @@ def test_cold_water_creeping_up_after_a_draw_off_is_not_standing_loss(rig):
     temp = stand(r, 270, 54.0, settling)
     temp = stand(r, 10, temp, lambda minute: 0.3)
     stand(r, 480, temp, lambda minute: 0.65 / 60)
+    assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.1)
+
+
+def test_heating_on_after_a_shower_in_the_start_up_time_stirs_the_tank(rig):
+    """On 12 and 20 December someone showered in the start-up time. Those sessions went on
+    to 54 °C, but still counted as never having stirred the tank: nothing was learned."""
+    r = rig(50, price=False)
+    r.c.manual_heat_enabled = True
+    simulate(r, 10, 50.0, lag=60)
+    _, temp = simulate(r, 40, 45.0, lag=60)
+    while r.on:
+        _, temp = simulate(r, 1, temp)
+    stand(r, 270, temp, settling)
     assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.1)
 
 
