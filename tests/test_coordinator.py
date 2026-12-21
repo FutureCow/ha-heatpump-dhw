@@ -697,10 +697,11 @@ def test_a_restart_in_the_start_up_time_leaves_the_cop_as_it_is(rig):
     assert straight and restarted == pytest.approx(straight, abs=0.02)
 
 
-def test_hours_of_heating_without_any_rise_show_in_the_cop(rig):
+@pytest.mark.parametrize("shower_at", [None, 2])
+def test_hours_of_heating_without_any_rise_show_in_the_cop(rig, shower_at):
     """Start-up time takes three hours at most. A pump that runs on without warming the
     tank has a fault, and that must not stay out of the COP as well."""
-    cop = metered_run(rig(45, price=False), lag=300)[-1]
+    cop = metered_run(rig(45, price=False), lag=300, shower_at=shower_at)[-1]
     assert cop is not None and cop < 1
 
 

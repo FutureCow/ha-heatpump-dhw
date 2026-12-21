@@ -1089,11 +1089,12 @@ class DHWCoordinator(DataUpdateCoordinator):
         first rise without a draw-off on the way is what the start-up lag is learned
         from.
         """
-        if self._draw_off:
+        # Every further fall starts the wait again. A reading that stands still does
+        # not, or a pump that fails after a shower would never reach the limit below.
+        if self._draw_off and (self._cold_from is None or boiler_temp < self._cold_from[1]):
             self._cold_from = (now, boiler_temp)
             self._session_mixed = False
             self._session_rise_seen = True
-            return
         if self._cold_from is None:
             return
         since, cold_temp = self._cold_from
@@ -1109,6 +1110,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             # No start-up time takes this long: from here on it is a pump that does
             # not warm the tank, and the COP has to show that.
             self._cold_from = None
+            self._draw_off = False
             self._session_rise_seen = True
 
     def _heat_up_minutes(self, boiler_temp: float | None, target_temp: float) -> float:
