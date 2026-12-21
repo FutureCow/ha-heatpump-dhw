@@ -227,6 +227,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._last_pump_run: datetime | None = None
         self._monthly_kwh: float = 0.0
         self._monthly_cost: float = 0.0
+        # Booked while the price sensor is unavailable, see _track_session.
+        self._last_price_eur: float | None = None
         self._monthly_month: int = datetime.now().month
         self._yearly_kwh: float = 0.0
         self._yearly_cost: float = 0.0
@@ -349,6 +351,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._month_start_meter = stored.get("month_start_meter")
         self._year_start_meter = stored.get("year_start_meter")
         self._last_session = stored.get("last_session", {})
+        self._last_price_eur = stored.get("last_price_eur")
         self._session_start_temp = stored.get("session_start_temp")
         self._meter_last = stored.get("meter_last")
         if self._meter_last is None and self._month_start_meter is not None:
@@ -439,6 +442,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 "month_start_meter": self._month_start_meter,
                 "year_start_meter": self._year_start_meter,
                 "last_session": self._last_session,
+                "last_price_eur": self._last_price_eur,
                 "session_start_temp": self._session_start_temp,
                 "meter_last": self._meter_last,
                 "manual_heat": self._manual_heat,
@@ -600,6 +604,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         boiler_temp, power_w, meter_kwh, surplus_w, price_eur, outside_temp, present = (
             self._read_sensors()
         )
+        if price_eur is not None:
+            self._last_price_eur = price_eur
         ambient_temp = self._ambient_temp(outside_temp)
         meter_kwh = self._usable_meter(meter_kwh, now)
         self._init_meter_baselines(meter_kwh)
@@ -2255,10 +2261,13 @@ class DHWCoordinator(DataUpdateCoordinator):
                 kwh_delta = 0.0
         else:
             kwh_delta = (power_w or 0) * UPDATE_INTERVAL / 3_600_000
-        cost_delta = kwh_delta * (price_eur or 0)
+        # The pump runs on while the price sensor drops out, also across a
+        # restart: those minutes cost what the last known price said, not EUR 0.
+        price = price_eur if price_eur is not None else self._last_price_eur
+        cost_delta = kwh_delta * (price or 0.0)
         _LOGGER.debug(
             "DHW session tick: kwh_delta=%.4f cost_delta=%.5f price=%.4f monthly_cost_before=%.4f",
-            kwh_delta, cost_delta, price_eur or 0, self._monthly_cost,
+            kwh_delta, cost_delta, price or 0.0, self._monthly_cost,
         )
 
         self._monthly_kwh += kwh_delta

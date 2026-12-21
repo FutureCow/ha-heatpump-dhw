@@ -645,3 +645,23 @@ def test_cold_water_creeping_up_after_a_draw_off_is_not_standing_loss(rig):
     temp = stand(r, 10, temp, lambda minute: 0.3)
     stand(r, 480, temp, lambda minute: 0.65 / 60)
     assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.1)
+
+
+# 23. Costs: a missing price
+
+def test_a_missing_price_costs_what_the_last_one_did(rig):
+    """The price sensor drops out now and then, also across a restart. Those minutes
+    were booked at EUR 0: the pump still ran, so they cost what the last known price
+    said."""
+    r = rig(45, price=False)
+    r.c.manual_heat_enabled = True
+    r.tick()
+    meter = 100.0
+    for minute in range(30):
+        meter += 0.0075
+        r.set(meter=round(meter, 4), power=450, price=0.3 if minute < 10 else "unavailable")
+        if minute == 20:
+            r.restart()
+        data = r.tick()
+    assert r.on
+    assert data["session_cost"] == pytest.approx(0.3 * 0.0075 * 30, abs=0.001)
