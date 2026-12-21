@@ -16,7 +16,7 @@ Intelligente sturing van je warmtepomp boiler (warm tapwater) op basis van zonne
 | 🏖️ Vakantie modus | Houdt een minimale temperatuur aan bij afwezigheid |
 | 📬 Push notificaties | Melding bij sessie start/einde, legionella run en storingen |
 | 📊 Energie tracking | kWh en kosten per sessie, maand en jaar — nauwkeuriger met energiemeter sensor |
-| 🧠 Slim leren | Leert opwarmtijd, verwarmingssnelheid en warmteverlies tank uit metingen |
+| 🧠 Slim leren | Leert opwarmtijd, opstarttijd, verwarmingssnelheid en warmteverlies tank uit metingen |
 | ⚡ COP berekening | Berekent en logt de coefficient of performance per sessie |
 | 🛡️ Anti-blokkeer | Korte verplichte run als de pomp te lang stilstond |
 
@@ -267,6 +267,8 @@ Alle onderstaande opties zijn instelbaar via **Instellingen → Integraties → 
 | Tankvolume (L) | `200` | Gebruikt voor COP-berekening |
 | Anti-blokkeer interval (dagen) | `3` | Maximaal aantal dagen zonder verwarming voordat een verplichte korte run plaatsvindt |
 | Voorspellend verwarmen | aan | Slaat prijsmodus over als er de komende dag veel zon verwacht wordt: tot 12:00 telt vandaag, daarna morgen. Werkt alleen met de zonne-energie modus aan (zodat de boiler daarna op zonne-energie wordt verwarmd) |
+
+> **Opstarttijd:** na het aanzetten verwarmt de warmtepomp eerst het koude water onder in de tank, en de tanksensor blijft dan een tijd staan: na een douche vaak bijna een uur. De integratie meet per sessie hoe lang het duurt voordat de sensor 0,3 °C boven de starttemperatuur komt. Sessies met een tapbeurt in die tijd tellen niet mee. De mediaan van de laatste 10 telt mee in de planning, de noodstart en de douchewaarschuwing. Je ziet hem als attribuut `startup_lag_min` van de sensor "Opwarmtijd (gemiddeld)". Zolang er nog niets gemeten is, rekent hij met 0.
 
 ### Vakantie modus
 

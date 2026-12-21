@@ -70,6 +70,8 @@ from .const import (
     MIN_HEAT_UP_SAMPLE_MINUTES,
     DRAW_OFF_DROP_C,
     MIN_PERIOD_COP_KWH,
+    STARTUP_LAG_MAX_MINUTES,
+    STARTUP_LAG_RISE_C,
     MODE_ANTI_BLOCK,
     MODE_BOOST,
     MODE_IDLE,
@@ -201,6 +203,10 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._cop_sessions: list[list[float]] = []  # [thermal_kwh, heating_kwh] per completed session
         self._loss_samples: list[float] = []  # °C/hour tank heat loss measurements
         self._heat_rate_samples: list[float] = []  # °C/hour heating rate measurements
+        # Minutes from pump-on until the tank sensor moves; see _startup_lag_minutes.
+        # _session_rise_seen: nothing left to measure in the current session.
+        self._lag_samples: list[float] = []
+        self._session_rise_seen: bool = True
         self._heat_rate_by_temp: dict[int, list[float]] = {}  # bucket floor °C -> rate samples
         self._last_heat_rate_temp: float | None = None  # baseline for curve learning
         self._last_heat_rate_time: datetime | None = None
@@ -280,6 +286,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         else:
             self._loss_samples = []
         self._heat_rate_samples = stored.get("heat_rate_samples", [])
+        self._lag_samples = stored.get("startup_lag_samples", [])
         raw_curve = stored.get("heat_rate_by_temp", {})
         # Bucket keys are floats, so they persist as str(25.0) == "25.0" — int()
         # raises ValueError on that, which async_setup_entry turns into a permanent
@@ -344,6 +351,8 @@ class DHWCoordinator(DataUpdateCoordinator):
             self._session_target_temp = stored.get("session_target_temp")
             self._session_notified = stored.get("session_notified", False)
             self._emergency_shower = self._stored_time(stored, "emergency_shower")
+            # Missing for a session started before the lag was learned: not measured.
+            self._session_rise_seen = stored.get("session_rise_seen", True)
 
         opts = self.entry.options
         self.solar_mode_enabled = stored.get("solar_mode_enabled", opts.get(OPT_SOLAR_MODE_ENABLED, True))
@@ -386,6 +395,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 "cop_sessions": self._cop_sessions[-HEAT_UP_SAMPLE_SIZE:],
                 "loss_samples": self._loss_samples[-HEAT_UP_SAMPLE_SIZE:],
                 "heat_rate_samples": self._heat_rate_samples[-HEAT_UP_SAMPLE_SIZE:],
+                "startup_lag_samples": self._lag_samples[-HEAT_UP_SAMPLE_SIZE:],
                 "heat_rate_by_temp": {str(k): v for k, v in self._heat_rate_by_temp.items()},
                 "last_legionella_run": self._last_legionella_run.isoformat() if self._last_legionella_run else None,
                 "legionella_active": self._legionella_active,
@@ -424,6 +434,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 "session_target_temp": self._session_target_temp,
                 "session_notified": self._session_notified,
                 "emergency_shower": self._emergency_shower.isoformat() if self._emergency_shower else None,
+                "session_rise_seen": self._session_rise_seen,
                 "vacation_active": self._vacation_active,
             }
         )
@@ -736,6 +747,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._session_target_temp = target_temp
         self._thermal_ref_temp = boiler_temp
         self._draw_off = False
+        self._session_rise_seen = False
 
     def _handle_period_resets(self, meter_kwh: float | None, now: datetime) -> None:
         """Reset monthly/yearly accumulators on rollover and sync kWh with the live meter."""
@@ -810,6 +822,8 @@ class DHWCoordinator(DataUpdateCoordinator):
             "next_heating": self._next_heating.isoformat() if self._next_heating else None,
             "planned_heating_slots": self._planned_slots,
             "heat_up_duration_min": round(mean(self._heat_up_samples)) if self._heat_up_samples else None,
+            "startup_lag_min": round(median(self._lag_samples)) if self._lag_samples else None,
+            "startup_lag_samples": len(self._lag_samples),
             "monthly_kwh": (
                 round(meter_kwh - self._month_start_meter, 3)
                 if meter_kwh is not None and self._month_start_meter is not None
@@ -953,6 +967,41 @@ class DHWCoordinator(DataUpdateCoordinator):
             hours += step / max(rate, 0.1)
             temp += step
         return hours
+
+    def _startup_lag_minutes(self, now: datetime, running: bool) -> float:
+        """Minutes the tank sensor stays put once the pump is on: the learned median.
+
+        The compressor runs from the first minute, but it heats the cold water at
+        the bottom of the tank first, so after a draw-off the sensor shows nothing
+        for most of an hour. Planned from the heat-rate curve alone, sessions ran
+        up to 2.6 times as long as planned and a shower could end up too cold.
+        A running session only has what is left of it, and none once it rose.
+        """
+        if not self._lag_samples:
+            return 0.0
+        lag = median(self._lag_samples)
+        if not running:
+            return lag
+        if self._session_rise_seen or self._session_start is None:
+            return 0.0
+        return max(0.0, lag - (now - self._session_start).total_seconds() / 60)
+
+    def _watch_for_first_rise(self, boiler_temp: float, now: datetime) -> None:
+        """Learn the start-up lag: minutes from pump-on until the sensor moves."""
+        if self._session_rise_seen or self._session_start is None:
+            return
+        elapsed = (now - self._session_start).total_seconds() / 60
+        start_temp = self._session_start_temp
+        if start_temp is None or self._draw_off or elapsed > STARTUP_LAG_MAX_MINUTES:
+            # Water drawn off, no start reading or no rise at all: this session
+            # says nothing about the lag.
+            self._session_rise_seen = True
+            return
+        if boiler_temp >= start_temp + STARTUP_LAG_RISE_C:
+            self._session_rise_seen = True
+            self._lag_samples.append(round(elapsed, 1))
+            if len(self._lag_samples) > HEAT_UP_SAMPLE_SIZE:
+                self._lag_samples.pop(0)
 
     def _heat_up_minutes(self, boiler_temp: float | None, target_temp: float) -> float:
         """Minutes needed to reach target_temp from the current tank temperature.
@@ -1198,9 +1247,13 @@ class DHWCoordinator(DataUpdateCoordinator):
         return sorted(result, key=lambda x: x[0])
 
     def _needed_slots(
-        self, boiler_temp: float | None, target_temp: float, slot_minutes: int
+        self,
+        boiler_temp: float | None,
+        target_temp: float,
+        slot_minutes: int,
+        lag_minutes: float = 0.0,
     ) -> int:
-        """Number of price slots needed to reach target_temp, from the learned heat-rate curve.
+        """Number of price slots needed to reach target_temp: start-up lag plus the curve.
 
         Uses `_estimate_heatup_hours` (temperature-bucketed rates) rather than
         a single flat average, since heating from cold is measurably faster
@@ -1209,8 +1262,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         """
         if boiler_temp is None or boiler_temp >= target_temp - TEMP_HYSTERESIS:
             return 0
-        hours = self._estimate_heatup_hours(boiler_temp, target_temp)
-        return max(1, math.ceil(round(hours * 60 / slot_minutes, 6)))
+        minutes = self._estimate_heatup_hours(boiler_temp, target_temp) * 60 + lag_minutes
+        return max(1, math.ceil(round(minutes / slot_minutes, 6)))
 
     def _upcoming_showers(
         self, now: datetime, schedules: list[dict], normal_temp: float, hours: int = 48
@@ -1342,9 +1395,10 @@ class DHWCoordinator(DataUpdateCoordinator):
             and self._to_local_slot(dt_util.now(), now.tzinfo, slot_minutes) == current_slot
             and self._to_local_slot(feasible[0][0], now.tzinfo, slot_minutes) == current_slot
         )
+        lag = self._startup_lag_minutes(now, running)
         slots = self._select_slots(
             feasible,
-            self._needed_slots(boiler_temp, target_temp, slot_minutes),
+            self._needed_slots(boiler_temp, target_temp, slot_minutes, lag),
             slot_minutes,
             self._opt(OPT_PRICE_MODE_CONSECUTIVE, DEFAULT_PRICE_MODE_CONSECUTIVE),
             running,
@@ -1486,7 +1540,13 @@ class DHWCoordinator(DataUpdateCoordinator):
             # Emergency: heat regardless of price/predictive within 2× the time
             # actually needed to reach shower temperature from the current tank temp.
             heat_up_required = self._heat_up_minutes(boiler_temp, required_temp)
-            if self._emergency_shower == shower_dt or hours_until * 60 <= 2 * heat_up_required:
+            # The lag is a fixed delay, not part of the estimate the factor 2 is a
+            # margin on, so it is added once.
+            lag = self._startup_lag_minutes(now, self._heating)
+            if (
+                self._emergency_shower == shower_dt
+                or hours_until * 60 <= lag + 2 * heat_up_required
+            ):
                 self._emergency_shower = shower_dt
                 return MODE_SCHEDULE, max(required_temp, heat_to)
 
@@ -1509,7 +1569,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 # otherwise fall back to fixed window near shower time.
                 if self._heating and self._active_mode in (MODE_PRICE, MODE_SCHEDULE):
                     return MODE_SCHEDULE, heat_to
-                if (shower_dt - now).total_seconds() / 60 <= heat_up_required + 10:
+                if (shower_dt - now).total_seconds() / 60 <= lag + heat_up_required + 10:
                     return MODE_SCHEDULE, max(required_temp, heat_to)
             # result is False: current slot is not a planned cheap slot → stop/don't start
 
@@ -1794,8 +1854,9 @@ class DHWCoordinator(DataUpdateCoordinator):
                 continue
 
             use_preheat = preheat_temp < required_temp and hours_until > 12.0 and not topup_due
-            heat_up_preheat = self._heat_up_minutes(boiler_temp, preheat_temp)
-            heat_up_required = self._heat_up_minutes(boiler_temp, required_temp)
+            lag = self._startup_lag_minutes(now, False)
+            heat_up_preheat = lag + self._heat_up_minutes(boiler_temp, preheat_temp)
+            heat_up_required = lag + self._heat_up_minutes(boiler_temp, required_temp)
 
             # Phase 1: preheat if shower is far and preheat not yet reached
             if use_preheat and (boiler_temp is None or boiler_temp < preheat_temp - TEMP_HYSTERESIS):
@@ -1869,7 +1930,10 @@ class DHWCoordinator(DataUpdateCoordinator):
                 continue
 
             use_preheat = preheat_temp < required_temp and hours_until > 12.0 and not topup_due
-            heat_up_required = self._heat_up_minutes(boiler_temp, required_temp)
+            heat_up_required = (
+                self._startup_lag_minutes(now, self._heating)
+                + self._heat_up_minutes(boiler_temp, required_temp)
+            )
 
             # Phase 1: preheat slots
             if use_preheat and (boiler_temp is None or boiler_temp < preheat_temp - TEMP_HYSTERESIS):
@@ -2152,6 +2216,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         # a sensor dropout is still counted once the sensor is back.
         if boiler_temp is not None:
             rise = self._counted_rise(boiler_temp)
+            self._watch_for_first_rise(boiler_temp, now)
             if self._draw_off:
                 # Heat delivered while water is drawn off leaves with that water
                 # and cannot be measured with one sensor, so these minutes are
@@ -2265,7 +2330,10 @@ class DHWCoordinator(DataUpdateCoordinator):
             if key in self._shower_warning_sent:
                 continue
 
-            heat_up_min = self._heat_up_minutes(boiler_temp, float(required_temp))
+            heat_up_min = (
+                self._startup_lag_minutes(now, self._heating)
+                + self._heat_up_minutes(boiler_temp, float(required_temp))
+            )
             if boiler_temp < required_temp - TEMP_HYSTERESIS and minutes_until < heat_up_min:
                 self._shower_warning_sent.add(key)
                 await self._notify(

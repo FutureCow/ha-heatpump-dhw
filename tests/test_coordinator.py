@@ -6,16 +6,24 @@ from datetime import timedelta
 from conftest import CLOCK, CURVE
 
 
-def simulate(r, minutes, temp, each=lambda: None):
-    """Run the tank forward: it heats along CURVE while the pump is on. Returns (starts, temp)."""
-    starts, was_on = 0, r.on
+def simulate(r, minutes, temp, each=lambda: None, lag=0):
+    """Run the tank forward: it heats along CURVE while the pump is on. Returns (starts, temp).
+
+    With a lag the sensor stays put for that many minutes after each start, as
+    the real tank does while the pump heats the cold water at the bottom first.
+    """
+    starts, was_on, on_for = 0, r.on, 0
     for _ in range(minutes):
         each()
         r.set(temp=round(temp, 1))
         r.tick()
         starts += r.on and not was_on
         was_on = r.on
-        temp += CURVE[int(temp // 5) * 5] / 60 if r.on else -0.005
+        on_for = on_for + 1 if r.on else 0
+        if not r.on:
+            temp -= 0.005
+        elif on_for > lag:
+            temp += CURVE[int(temp // 5) * 5] / 60
     return starts, temp
 
 
@@ -429,3 +437,48 @@ def test_session_handed_from_shower_plan_to_price_is_one_session(rig):
     assert starts == 1 and not r.on
     assert len([n for n in r.notifications if n.startswith("Boiler klaar")]) == 1
     assert r.c._heat_up_samples[0] > 90
+
+
+# 19. Start-up lag: the tank sensor stays put for most of an hour after a start
+
+def with_lag(rig, minutes, temp, hour, **kwargs):
+    r = rig(temp, hour=hour, **kwargs)
+    r.hass.stored["startup_lag_samples"] = [minutes]
+    r.restart()
+    return r
+
+
+def test_start_up_lag_is_learned_from_a_session(rig):
+    r = rig(45, hour=2)
+    r.prices(lambda h: 0.3)
+    simulate(r, 240, 45.0, lag=50)
+    assert len(r.c._lag_samples) == 1 and 50 <= r.c._lag_samples[0] <= 58
+
+
+def test_plan_reserves_the_start_up_lag(rig):
+    r = with_lag(rig, 55, 47, hour=0)
+    r.quarter_prices(lambda t: 0.3)
+    # 47 -> 55 °C along the curve is 85 minutes, plus 55: ten quarters, not six
+    assert len(r.tick()["planned_heating_slots"]) == 10
+
+
+def test_running_session_counts_only_what_is_left_of_the_lag(rig):
+    r = with_lag(rig, 55, 45, hour=2)
+    r.prices(lambda h: 0.3)
+    simulate(r, 40, 45.0, lag=60)
+    assert r.on and r.c._startup_lag_minutes(CLOCK[0], running=True) == 15
+    simulate(r, 30, 45.0, lag=0)
+    assert r.c._startup_lag_minutes(CLOCK[0], running=True) == 0
+
+
+def test_emergency_start_leaves_room_for_the_start_up_lag(rig):
+    """Price cap blocks the plan, so only the emergency start can save this shower."""
+    r = with_lag(rig, 55, 47, hour=15, options={"price_threshold_eur": 0.1}, showers=[("17:00", 50)])
+    _, temp = simulate(r, 120, 47.0, lag=55)
+    assert temp >= 49
+
+
+def test_shower_warning_counts_the_start_up_lag(rig):
+    r = with_lag(rig, 55, 47, hour=16, options={"price_threshold_eur": 0.1}, showers=[("17:00", 50)])
+    r.tick()
+    assert [n for n in r.notifications if "niet op tijd warm" in n]

@@ -252,6 +252,11 @@ class DHWSensor(DHWEntity, SensorEntity):
                 "thermal_kwh": self.coordinator.data.get(f"{period}_thermal_kwh"),
                 "heating_kwh": self.coordinator.data.get(f"{period}_heating_kwh"),
             }
+        if self.entity_description.key == "heat_up_duration_min":
+            return {
+                "startup_lag_min": self.coordinator.data.get("startup_lag_min"),
+                "startup_lag_samples": self.coordinator.data.get("startup_lag_samples"),
+            }
         if self.entity_description.key == "learned_heat_rate":
             data = self.coordinator.data
             return {

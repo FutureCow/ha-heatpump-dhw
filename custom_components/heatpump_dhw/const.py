@@ -178,3 +178,12 @@ MIN_PERIOD_COP_KWH = 0.5
 # being drawn off, not the start-up dip of a few tenths that a session recovers.
 DRAW_OFF_DROP_C = 1.0
 DEFAULT_HEAT_RATE = 5.0  # °C/h fallback when no curve data is learned yet
+# Start-up lag: after the pump comes on, the compressor heats the cold water at
+# the bottom of the tank first and the sensor stays put, measured at 25–75
+# minutes after a draw-off. The lag ends once the sensor is this far above the
+# temperature the session started at; a rise of a few tenths is out of reach of
+# sensor noise and the start-up dip is recovered by then.
+STARTUP_LAG_RISE_C = 0.3
+# Longer than this without that rise is not a start-up lag but a fault or a
+# long draw-off, and is not learned.
+STARTUP_LAG_MAX_MINUTES = 180.0
