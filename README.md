@@ -284,7 +284,12 @@ Per schema stel je in:
 - Dagen van de week
 - Vereiste temperatuur
 
-De integratie berekent automatisch wanneer het voorverwarmen moet starten op basis van de geleerde opwarmtijd.
+De integratie berekent automatisch wanneer het voorverwarmen moet starten op basis van de geleerde opwarmtijd. Het verwarmen voor een douche is een kwartier van tevoren klaar.
+
+Meer dan 12 uur voor de douche verwarmt hij tot de voorverwarmtemperatuur, daarna tot de douchetemperatuur. Met de prijsmodus aan werken het schema en het bijwarmen op prijs samen:
+- Staat het bijwarmen op prijs al gepland, dan slaat hij het voorverwarmen over: dat bijwarmen gaat toch naar de normale temperatuur, in de goedkoopste uren van het komende etmaal.
+- Een lopende prijssessie maakt zijn beurt af. Het schema neemt hem niet over, zolang de normale temperatuur genoeg is voor de douche.
+- Loopt een schemasessie door als prijssessie, dan telt dat als één sessie: de melding "klaar", de opwarmtijd en de COP gaan over het geheel.
 
 ## Vakantie modus
 

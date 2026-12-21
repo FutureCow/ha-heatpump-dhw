@@ -580,7 +580,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         )
 
         await self._track_session(
-            boiler_temp, power_w, price_eur, outside_temp, ambient_temp, meter_kwh, now, desired_temp
+            boiler_temp, power_w, price_eur, outside_temp, ambient_temp, meter_kwh, now,
+            desired_temp, desired_mode,
         )
         await self._apply_control(desired_mode, desired_temp, boiler_temp, power_w, meter_kwh, now)
 
@@ -1448,6 +1449,20 @@ class DHWCoordinator(DataUpdateCoordinator):
         if not running:
             self._emergency_shower = None
 
+        # A running price session heats to normal_temp, which serves every shower
+        # that needs no more. Taken over by the shower plan it was retargeted to
+        # the shower temperature: it stopped at 49 °C and the restart for the rest
+        # ran into the morning peak.
+        if (
+            self._heating
+            and self._active_mode == MODE_PRICE
+            and boiler_temp < normal_temp - TEMP_HYSTERESIS
+            and all(required <= normal_temp for _, required in upcoming)
+        ):
+            return MODE_PRICE, normal_temp
+
+        topup_due = self._price_topup_due(now, boiler_temp, normal_temp)
+
         for shower_dt, required_temp in upcoming:
             hours_until = (shower_dt - now).total_seconds() / 3600
             use_preheat = preheat_temp < required_temp and hours_until > 12.0
@@ -1476,6 +1491,12 @@ class DHWCoordinator(DataUpdateCoordinator):
                 return MODE_SCHEDULE, max(required_temp, heat_to)
 
             if skip_predictive or price_too_high:
+                continue
+
+            if use_preheat and topup_due:
+                # Topping up on price heats to normal_temp in the cheapest hours
+                # of the coming day, so preheating next to it is redundant: it
+                # only split the night into a 40 °C session and a price session.
                 continue
 
             result = self._in_cheap_slot_for_deadline(
@@ -1761,6 +1782,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         boiler_temp = self._state_float(self.cfg.get(CONF_BOILER_TEMP_SENSOR))
         normal_temp = self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP)
         preheat_temp = self._opt(OPT_PREHEAT_TEMP, DEFAULT_PREHEAT_TEMP)
+        # Same rule as _decide_price_schedule: no preheat while topping up is due.
+        topup_due = self._price_topup_due(now, boiler_temp, normal_temp)
         candidates: list[datetime] = []
 
         for shower_dt, required_temp in self._upcoming_showers(now, schedules, normal_temp):
@@ -1770,7 +1793,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             if boiler_temp is not None and boiler_temp >= required_temp - TEMP_HYSTERESIS:
                 continue
 
-            use_preheat = preheat_temp < required_temp and hours_until > 12.0
+            use_preheat = preheat_temp < required_temp and hours_until > 12.0 and not topup_due
             heat_up_preheat = self._heat_up_minutes(boiler_temp, preheat_temp)
             heat_up_required = self._heat_up_minutes(boiler_temp, required_temp)
 
@@ -1836,6 +1859,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         boiler_temp = self._state_float(self.cfg.get(CONF_BOILER_TEMP_SENSOR))
         normal_temp = self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP)
         preheat_temp = self._opt(OPT_PREHEAT_TEMP, DEFAULT_PREHEAT_TEMP)
+        topup_due = self._price_topup_due(now, boiler_temp, normal_temp)
         all_slots: set[datetime] = set()
 
         for shower_dt, required_temp in self._upcoming_showers(now, schedules, normal_temp):
@@ -1844,7 +1868,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             if boiler_temp is not None and boiler_temp >= required_temp - TEMP_HYSTERESIS:
                 continue
 
-            use_preheat = preheat_temp < required_temp and hours_until > 12.0
+            use_preheat = preheat_temp < required_temp and hours_until > 12.0 and not topup_due
             heat_up_required = self._heat_up_minutes(boiler_temp, required_temp)
 
             # Phase 1: preheat slots
@@ -2073,6 +2097,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         meter_kwh: float | None,
         now: datetime,
         desired_temp: float = 0.0,
+        desired_mode: str = MODE_IDLE,
     ) -> None:
         if not self._heating or self._session_start is None:
             return
@@ -2148,16 +2173,17 @@ class DHWCoordinator(DataUpdateCoordinator):
         if cop_kwh > 0 and sess.get("thermal_kwh", 0.0) > 0:
             sess["cop"] = round(sess["thermal_kwh"] / cop_kwh, 2)
 
-        # Session complete when boiler reaches the target set at session start.
-        # Using _session_target_temp (stored at pump-on) avoids the pitfall where
-        # _decide_mode returns IDLE (and desired_temp = normal_temp) at the moment
-        # the boiler hits preheat_temp, causing the completion check to fail.
-        target_temp = (
-            self._session_target_temp
-            if self._session_target_temp is not None and self._session_target_temp > 0
-            else desired_temp if desired_temp > 0
-            else self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP)
-        )
+        # Session complete when boiler reaches its target. While the pump goes on
+        # heating that is the target it goes on with: a shower session that price
+        # mode continues to 55 °C used to count as done at 49 °C, with half the
+        # heat-up time and an early "klaar". When it stops, _decide_mode reports
+        # IDLE with normal_temp, so the target set for the session counts then.
+        if desired_mode != MODE_IDLE and desired_temp > 0:
+            target_temp = desired_temp
+        elif self._session_target_temp is not None and self._session_target_temp > 0:
+            target_temp = self._session_target_temp
+        else:
+            target_temp = self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP)
         if (
             not self._session_notified
             and boiler_temp is not None

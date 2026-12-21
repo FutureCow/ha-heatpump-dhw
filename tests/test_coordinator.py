@@ -245,20 +245,25 @@ def test_forecast_day_is_read_in_local_time(rig):
 
 # 8. Setpoint and mode changes during a session
 
-def test_setpoint_follows_a_new_target_in_the_same_mode(rig):
-    r = rig(30, showers=[("13:30", 50)])
+def two_showers(rig):
+    """A shower at 03:00 needing 45 °C, then one at 04:00 needing 50 °C."""
+    r = rig(40, showers=[("03:00", 45), ("04:00", 50)])
     r.prices(lambda h: 0.3 if h < 14 else 0.5)
+    return r
+
+
+def test_setpoint_follows_a_new_target_in_the_same_mode(rig):
+    r = two_showers(rig)
     r.tick(20)
-    assert r.setpoints == [40]
-    r.set(temp=37)
-    r.tick(60)
-    assert r.setpoints == [40, 50]
+    assert r.setpoints == [45] and r.c.active_mode == "schedule"
+    r.set(temp=44)
+    r.tick(5)
+    assert r.setpoints == [45, 50] and r.c.active_mode == "schedule"
 
 
 def test_clamped_setpoint_is_not_sent_every_minute(rig):
-    r = rig(30, showers=[("13:30", 50)])
+    r = two_showers(rig)
     r.sensors["setpoint"].attributes["min"] = 55
-    r.prices(lambda h: 0.3 if h < 14 else 0.5)
     r.tick(20)
     assert r.setpoints == [55]
 
@@ -398,3 +403,29 @@ def test_pump_switched_on_outside_the_integration_starts_a_new_session(rig):
     r.tick(3)
     assert r.c._session_start >= CLOCK[0] - timedelta(minutes=5)
     assert not r.c._heat_up_samples
+
+
+# 18. Shower plan and price mode hand over without fighting
+
+def test_shower_plan_leaves_a_running_price_session_alone(rig):
+    """At 05:00 the shower is 12 hours away and the hour is cheap for it too."""
+    r = rig(40, hour=4, showers=[("17:00", 50)])
+    r.prices(cheapest_around(5))
+    starts, _ = simulate(r, 180, 40.0)
+    assert starts == 1 and r.setpoints == [55] and not r.on
+
+
+def test_cold_tank_at_night_heats_on_price_without_a_preheat_session(rig):
+    r = rig(32, hour=2, showers=[("17:00", 50)])
+    r.prices(cheapest_around(2))
+    starts, _ = simulate(r, 300, 32.0)
+    assert starts == 1 and r.setpoints == [55] and not r.on
+
+
+def test_session_handed_from_shower_plan_to_price_is_one_session(rig):
+    r = rig(44, hour=6, showers=[("17:00", 50)])
+    r.prices(cheapest_around(6))
+    starts, _ = simulate(r, 180, 44.0)
+    assert starts == 1 and not r.on
+    assert len([n for n in r.notifications if n.startswith("Boiler klaar")]) == 1
+    assert r.c._heat_up_samples[0] > 90
