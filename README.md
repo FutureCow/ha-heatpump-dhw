@@ -269,6 +269,8 @@ Alle onderstaande opties zijn instelbaar via **Instellingen → Integraties → 
 | Voorspellend verwarmen | aan | Slaat prijsmodus over als er de komende dag veel zon verwacht wordt: tot 12:00 telt vandaag, daarna morgen. Werkt alleen met de zonne-energie modus aan (zodat de boiler daarna op zonne-energie wordt verwarmd) |
 
 > **Opstarttijd:** na het aanzetten verwarmt de warmtepomp eerst het koude water onder in de tank, en de tanksensor blijft dan een tijd staan: na een douche vaak bijna een uur. De integratie meet per sessie hoe lang het duurt voordat de sensor 0,3 °C boven de starttemperatuur komt. Sessies met een tapbeurt in die tijd tellen niet mee. De mediaan van de laatste 10 telt mee in de planning, de noodstart en de douchewaarschuwing. Je ziet hem als attribuut `startup_lag_min` van de sensor "Opwarmtijd (gemiddeld)". Zolang er nog niets gemeten is, rekent hij met 0.
+>
+> Die wachttijd hoort bij koud water onder de sensor. Is er sinds de vorige sessie niets getapt, dan is de tank nog doorgeroerd en reageert de sensor binnen enkele minuten. Een herstart telt dan geen opstarttijd, en zo'n start meet hij ook niet. Tappen herkent hij aan een daling die groter is dan het stilstandsverlies plus 1 °C.
 
 ### Vakantie modus
 

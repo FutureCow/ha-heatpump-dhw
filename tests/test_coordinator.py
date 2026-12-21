@@ -485,6 +485,53 @@ def test_shower_warning_counts_the_start_up_lag(rig):
     assert [n for n in r.notifications if "niet op tijd warm" in n]
 
 
+def shower_then_tonight(t):
+    """Cheapest for the 17:00 shower before noon; for the top-up to 55 °C only 22:00-23:30."""
+    if t.day == 20 and 10 <= t.hour < 12:
+        return 0.30 if t.hour * 60 + t.minute < 11 * 60 + 45 else 0.31
+    if t.day == 20 and (t.hour == 22 or (t.hour == 23 and t.minute < 30)):
+        return 0.20
+    return 0.45
+
+
+def stopped_at_the_shower_target(rig):
+    """A shower session from 46 °C stops at 49 °C around 11:27; the top-up waits for tonight."""
+    r = with_lag(rig, 55, 46, hour=10, showers=[("17:00", 50)])
+    r.quarter_prices(shower_then_tonight)
+    starts, _ = simulate(r, 90, 46.0, lag=55)
+    assert starts == 1 and not r.on
+    return r
+
+
+def test_no_restart_right_after_a_stop_on_a_tank_just_heated(rig):
+    """Right after a session the water is stirred and a restart shows a rise within
+    minutes. Counting the start-up time anyway asked for more quarters than tonight
+    has, so the pump went back on five minutes after it stopped."""
+    r = stopped_at_the_shower_target(rig)
+    r.set(temp=49.0)
+    for _ in range(30):
+        r.tick()
+        assert not r.on
+
+
+def test_water_drawn_off_after_a_stop_brings_the_start_up_time_back(rig):
+    r = stopped_at_the_shower_target(rig)
+    r.set(temp=49.0)
+    r.restart()
+    r.tick()
+    assert r.c._startup_lag_minutes(CLOCK[0], running=False) == 0
+    r.set(temp=45.0)
+    r.tick()
+    assert r.c._startup_lag_minutes(CLOCK[0], running=False) > 50
+
+
+def test_a_start_on_a_tank_just_heated_teaches_no_start_up_time(rig):
+    r = stopped_at_the_shower_target(rig)
+    r.c.manual_heat_enabled = True
+    simulate(r, 30, 49.0)
+    assert r.on and min(r.c._lag_samples) > 50
+
+
 # 20. Summer time: on 28 March 2027 the clock jumps from 02:00 to 03:00
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")

@@ -207,6 +207,12 @@ class DHWCoordinator(DataUpdateCoordinator):
         # _session_rise_seen: nothing left to measure in the current session.
         self._lag_samples: list[float] = []
         self._session_rise_seen: bool = True
+        # The lag is cold water drawn in below the sensor. _mixed_at: when and at
+        # what temperature the pump last left the tank stirred, None once water
+        # may have been drawn off since. _session_mixed: this session's heat has
+        # reached the sensor, or there was no cold water to begin with.
+        self._mixed_at: tuple[datetime, float] | None = None
+        self._session_mixed: bool = False
         self._heat_rate_by_temp: dict[int, list[float]] = {}  # bucket floor °C -> rate samples
         self._last_heat_rate_temp: float | None = None  # baseline for curve learning
         self._last_heat_rate_time: datetime | None = None
@@ -287,6 +293,9 @@ class DHWCoordinator(DataUpdateCoordinator):
             self._loss_samples = []
         self._heat_rate_samples = stored.get("heat_rate_samples", [])
         self._lag_samples = stored.get("startup_lag_samples", [])
+        mixed_since = self._stored_time(stored, "mixed_since")
+        mixed_temp = stored.get("mixed_temp")
+        self._mixed_at = (mixed_since, mixed_temp) if mixed_since and mixed_temp is not None else None
         raw_curve = stored.get("heat_rate_by_temp", {})
         # Bucket keys are floats, so they persist as str(25.0) == "25.0" — int()
         # raises ValueError on that, which async_setup_entry turns into a permanent
@@ -353,6 +362,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             self._emergency_shower = self._stored_time(stored, "emergency_shower")
             # Missing for a session started before the lag was learned: not measured.
             self._session_rise_seen = stored.get("session_rise_seen", True)
+            self._session_mixed = stored.get("session_mixed", False)
 
         opts = self.entry.options
         self.solar_mode_enabled = stored.get("solar_mode_enabled", opts.get(OPT_SOLAR_MODE_ENABLED, True))
@@ -435,6 +445,9 @@ class DHWCoordinator(DataUpdateCoordinator):
                 "session_notified": self._session_notified,
                 "emergency_shower": self._emergency_shower.isoformat() if self._emergency_shower else None,
                 "session_rise_seen": self._session_rise_seen,
+                "session_mixed": self._session_mixed,
+                "mixed_since": self._mixed_at[0].isoformat() if self._mixed_at else None,
+                "mixed_temp": self._mixed_at[1] if self._mixed_at else None,
                 "vacation_active": self._vacation_active,
             }
         )
@@ -584,6 +597,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         meter_kwh = self._usable_meter(meter_kwh, now)
         self._init_meter_baselines(meter_kwh)
         self._sync_switch_state(now, boiler_temp, meter_kwh)
+        if not self._heating:
+            self._watch_for_draw_off(now, boiler_temp, ambient_temp)
         await self._refresh_sunny_forecast(now)
 
         desired_mode, desired_temp = self._decide_mode(
@@ -729,6 +744,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 self._begin_session(now, boiler_temp, meter_kwh, None)
             if not actual_on:
                 self._applied_mode = MODE_IDLE
+                self._remember_stirred_tank(now, boiler_temp)
 
     def _begin_session(
         self,
@@ -747,7 +763,27 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._session_target_temp = target_temp
         self._thermal_ref_temp = boiler_temp
         self._draw_off = False
-        self._session_rise_seen = False
+        # Water the pump has just stirred moves the sensor within minutes: no
+        # start-up time to plan for, and none to learn from.
+        self._session_mixed = self._mixed_at is not None
+        self._session_rise_seen = self._session_mixed
+
+    def _remember_stirred_tank(self, now: datetime, boiler_temp: float | None) -> None:
+        """At a stop: whether this session's heat reached the sensor, with no water drawn off."""
+        stirred = self._session_mixed and not self._draw_off and boiler_temp is not None
+        self._mixed_at = (now, boiler_temp) if stirred else None
+
+    def _watch_for_draw_off(
+        self, now: datetime, boiler_temp: float | None, ambient_temp: float | None
+    ) -> None:
+        """Forget the stirred tank once it has lost more than standing losses explain."""
+        if self._mixed_at is None or boiler_temp is None:
+            return
+        since, left_at = self._mixed_at
+        hours = max(0.0, (now - since).total_seconds() / 3600)
+        expected = self._loss_rate_at(boiler_temp, ambient_temp) * hours
+        if boiler_temp < left_at - expected - DRAW_OFF_DROP_C:
+            self._mixed_at = None
 
     def _handle_period_resets(self, meter_kwh: float | None, now: datetime) -> None:
         """Reset monthly/yearly accumulators on rollover and sync kWh with the live meter."""
@@ -976,12 +1012,17 @@ class DHWCoordinator(DataUpdateCoordinator):
         for most of an hour. Planned from the heat-rate curve alone, sessions ran
         up to 2.6 times as long as planned and a shower could end up too cold.
         A running session only has what is left of it, and none once it rose.
+
+        Without water drawn off since the pump last stirred the tank there is no
+        cold water to heat first, and a start shows within minutes. Counting the
+        lag there too made a stop followed by a restart look cheaper than the
+        plan the pump had just stopped for, so it went back on five minutes later.
         """
         if not self._lag_samples:
             return 0.0
         lag = median(self._lag_samples)
         if not running:
-            return lag
+            return lag if self._mixed_at is None else 0.0
         if self._session_rise_seen or self._session_start is None:
             return 0.0
         return max(0.0, lag - (now - self._session_start).total_seconds() / 60)
@@ -999,6 +1040,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             return
         if boiler_temp >= start_temp + STARTUP_LAG_RISE_C:
             self._session_rise_seen = True
+            self._session_mixed = True
             self._lag_samples.append(round(elapsed, 1))
             if len(self._lag_samples) > HEAT_UP_SAMPLE_SIZE:
                 self._lag_samples.pop(0)
@@ -2008,6 +2050,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 await self._notify(f"Boiler verwarming gestart ({mode}), doel: {desired_temp:.0f}°C")
             else:
                 await self._turn_off_heatpump()
+                self._remember_stirred_tank(now, boiler_temp)
                 self._thermal_ref_temp = None
                 log = _LOGGER.debug if prev_mode == MODE_ANTI_BLOCK else _LOGGER.info
                 log("DHW: stop heating previous_mode=%s", prev_mode)
