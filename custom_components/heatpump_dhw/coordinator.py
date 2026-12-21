@@ -1630,6 +1630,12 @@ class DHWCoordinator(DataUpdateCoordinator):
                     )
                 else:
                     return MODE_LEGIONELLA, leg_temp
+        elif self._legionella_active:
+            # Switched off during a run: cancelled, neither completed nor timed
+            # out. Left active, it timed out days later once switched back on.
+            self._legionella_active = False
+            self._legionella_start = None
+            self._legionella_timed_out = False
 
         # 3. Vacation status — detect before boost/solar/price so those modes respect it
         if self.vacation_mode_enabled and not self._vacation_manual:
@@ -1892,12 +1898,19 @@ class DHWCoordinator(DataUpdateCoordinator):
                 self._last_session["running_kwh"] = 0.0
                 self._last_session["running_cost"] = 0.0
                 if prev_mode == MODE_LEGIONELLA:
+                    # Only a run that reached its temperature in this session is
+                    # done; one that was switched off is not reported as such.
+                    completed = (
+                        self._last_legionella_run is not None
+                        and self._session_start is not None
+                        and self._last_legionella_run >= self._session_start
+                    )
                     if self._legionella_timed_out:
                         await self._notify(
                             "⚠️ Legionella preventie niet voltooid: doeltemperatuur "
                             "niet bereikt binnen de veiligheidslimiet."
                         )
-                    else:
+                    elif completed:
                         await self._notify("Legionella preventie run voltooid.")
                 if prev_mode == MODE_ANTI_BLOCK:
                     self._last_pump_run = now

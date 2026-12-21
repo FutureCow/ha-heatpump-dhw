@@ -359,3 +359,20 @@ def test_a_target_above_the_boiler_maximum_is_a_warning(rig, caplog):
     r = rig(45)
     asyncio.run(r.c._set_target_temp(80))
     assert r.setpoints == [70] and warnings(caplog)
+
+
+# 15. Legionella switched off during a run
+
+def test_legionella_switched_off_during_a_run_is_cancelled(rig, caplog):
+    r = rig(50, hour=13, legionella=True, price=False)
+    r.tick(10)
+    assert r.on and r.c.active_mode == "legionella"
+    r.c.legionella_mode_enabled = False
+    r.tick(10)
+    assert not r.on and not r.c._legionella_active
+    assert not [n for n in r.notifications if "Legionella" in n]
+    caplog.clear()
+    r.skip(days=3)
+    r.c.legionella_mode_enabled = True
+    r.tick()
+    assert not warnings(caplog)
