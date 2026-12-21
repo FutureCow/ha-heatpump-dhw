@@ -1,24 +1,24 @@
 /**
- * Heat Pump DHW Card — v2.19
+ * Heat Pump DHW Card — v2.20
  *
  * Configuratie:
  *   type: custom:heatpump-dhw-card
  *   title: Warmtepomp Boiler           # optioneel
- *   temp_sensor: sensor.dhw_boiler_temp
- *   mode_sensor: sensor.dhw_active_mode
- *   status_sensor: sensor.dhw_status_text
- *   power_sensor: sensor.dhw_power_w          # optioneel
- *   session_kwh_sensor: sensor.dhw_session_kwh
- *   session_cost_sensor: sensor.dhw_session_cost
- *   next_heating_sensor: sensor.dhw_next_heating
+ *   temp_sensor: sensor.heat_pump_dhw_boiler_temperatuur
+ *   mode_sensor: sensor.heat_pump_dhw_actieve_modus
+ *   status_sensor: sensor.heat_pump_dhw_status
+ *   power_sensor: sensor.heat_pump_dhw_huidig_vermogen  # optioneel
+ *   session_kwh_sensor: sensor.heat_pump_dhw_sessie_energie
+ *   session_cost_sensor: sensor.heat_pump_dhw_sessie_kosten
+ *   next_heating_sensor: sensor.heat_pump_dhw_volgende_verwarming
  *   price_forecast_sensor: sensor.dynamic_electricity_price  # voor prijsgrafiek
  *   target_temp_sensor: number.boiler_setpoint  # optioneel, doeltemperatuur
- *   solar_switch: switch.dhw_solar_mode
- *   price_switch: switch.dhw_price_mode
- *   boost_switch: switch.dhw_boost_mode
- *   vacation_switch: switch.dhw_on_vacation
- *   legionella_switch: switch.dhw_legionella_mode
- *   manual_switch: switch.dhw_manual_mode   # grote aan/uit knop bovenaan
+ *   solar_switch: switch.heat_pump_dhw_zonne_energie_modus
+ *   price_switch: switch.heat_pump_dhw_schema_prijs_modus
+ *   boost_switch: switch.heat_pump_dhw_boost_modus
+ *   vacation_switch: switch.heat_pump_dhw_op_vakantie
+ *   legionella_switch: switch.heat_pump_dhw_legionella_preventie
+ *   manual_switch: switch.heat_pump_dhw_handmatig_verwarmen  # grote aan/uit knop bovenaan
  */
 
 const MODE_COLORS = {
@@ -45,7 +45,8 @@ const MODE_LABELS = {
   anti_block: "Anti-blokkeer",
 };
 
-const HEATING_MODES = new Set(["solar", "boost", "price", "schedule", "legionella", "manual", "anti_block"]);
+// The integration reports a mode only while the pump is on for it, vacation included.
+const HEATING_MODES = new Set(["solar", "boost", "price", "schedule", "legionella", "vacation", "manual", "anti_block"]);
 
 class HeatpumpDhwCard extends HTMLElement {
   setConfig(config) {
@@ -96,6 +97,15 @@ class HeatpumpDhwCard extends HTMLElement {
     if (!statusText) return null;
     const m = statusText.match(/→\s*(\d+(?:\.\d+)?)\s*°C/);
     return m ? parseFloat(m[1]) : null;
+  }
+
+  // Home Assistant passes a new hass on every state change in the house, several times a
+  // second. A button that is replaced between press and release loses the mouse click, so a
+  // part is only written when it looks different, and the buttons are a part of their own.
+  _fill(part, html) {
+    if (part.shown === html) return;
+    part.shown = html;
+    part.innerHTML = html;
   }
 
   async _toggleSwitch(id) {
@@ -367,17 +377,18 @@ class HeatpumpDhwCard extends HTMLElement {
 
     const powerStr = power && power !== "unknown" ? ` &nbsp;·&nbsp; ⚡ ${this._fmt(power, 0)} W` : "";
 
-    this.innerHTML = `<ha-card>
+    if (!this._info) {
+      this.innerHTML = `<ha-card>
       <style>
         ha-card { padding:16px; font-family:var(--primary-font-family,sans-serif); }
         .dhw-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
         .dhw-title  { font-size:1rem; font-weight:600; color:var(--primary-text-color); }
-        .dhw-badge  { padding:3px 10px; border-radius:99px; font-size:0.75rem; font-weight:600; color:#fff; background:${modeColor}; }
+        .dhw-badge  { padding:3px 10px; border-radius:99px; font-size:0.75rem; font-weight:600; color:#fff; }
         .dhw-temp-row { display:flex; align-items:center; gap:14px; margin-bottom:10px; }
-        .dhw-icon { font-size:2.4rem; line-height:1; flex-shrink:0; width:44px; text-align:center;
-          ${isHeating ? "animation:dhw-pulse 1.4s ease-in-out infinite;" : ""} }
+        .dhw-icon { font-size:2.4rem; line-height:1; flex-shrink:0; width:44px; text-align:center; }
+        .dhw-heating { animation:dhw-pulse 1.4s ease-in-out infinite; }
         @keyframes dhw-pulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.2)} }
-        .dhw-temp-val { font-size:3rem; font-weight:700; line-height:1; color:${tempColor}; }
+        .dhw-temp-val { font-size:3rem; font-weight:700; line-height:1; }
         .dhw-temp-unit { font-size:1.3rem; color:var(--secondary-text-color); }
         .dhw-bar-wrap { flex:1; align-self:center; }
         .dhw-bar-track { height:10px; background:var(--divider-color,#e5e7eb); border-radius:5px; overflow:visible; position:relative; }
@@ -398,16 +409,28 @@ class HeatpumpDhwCard extends HTMLElement {
         .manual-btn-on  { background:#f97316; color:#fff; box-shadow:0 0 0 3px rgba(249,115,22,0.3); }
         .manual-btn:hover { opacity:0.85; }
       </style>
+      <div class="dhw-info"></div>
+      <hr class="dhw-divider">
+      <div class="dhw-controls"></div>
+    </ha-card>`;
+      this._info = this.querySelector(".dhw-info");
+      this._controls = this.querySelector(".dhw-controls");
+      this._controls.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("button");
+        if (btn) this._toggleSwitch(btn.dataset.entity);
+      });
+    }
 
+    this._fill(this._info, `
       <div class="dhw-header">
         <div class="dhw-title">💧 ${title}</div>
-        <span class="dhw-badge">${modeLabel}</span>
+        <span class="dhw-badge" style="background:${modeColor};">${modeLabel}</span>
       </div>
 
       <div class="dhw-temp-row">
-        <div class="dhw-icon">${isHeating ? "🔥" : "💧"}</div>
+        <div class="dhw-icon${isHeating ? " dhw-heating" : ""}">${isHeating ? "🔥" : "💧"}</div>
         <div>
-          <span class="dhw-temp-val">${this._fmt(temp, 1, "—")}</span>
+          <span class="dhw-temp-val" style="color:${tempColor};">${this._fmt(temp, 1, "—")}</span>
           <span class="dhw-temp-unit">°C</span>
         </div>
         <div class="dhw-bar-wrap">
@@ -431,44 +454,37 @@ class HeatpumpDhwCard extends HTMLElement {
 
       ${isHeating
         ? `<div class="dhw-next">🔥 Nu aan het verwarmen${plannedMinutes ? ` &nbsp;(~${plannedMinutes} min gepland)` : ""}</div>`
-        : nextRel ? `<div class="dhw-next">🚿 Volgende verwarming: <strong>${nextRel}</strong>${plannedMinutes ? ` &nbsp;(~${plannedMinutes} min)` : ""}</div>` : ""}
+        : nextRel ? `<div class="dhw-next">🚿 Volgende verwarming: <strong>${nextRel}</strong>${plannedMinutes ? ` &nbsp;(~${plannedMinutes} min)` : ""}</div>` : ""}`);
 
-      <hr class="dhw-divider">
+    this._fill(this._controls, `
       ${c.manual_switch ? (() => {
         const manOn = this._state(c.manual_switch) === "on";
-        return `<button class="manual-btn ${manOn ? "manual-btn-on" : "manual-btn-off"}" id="manual-toggle-btn">
+        return `<button class="manual-btn ${manOn ? "manual-btn-on" : "manual-btn-off"}" data-entity="${c.manual_switch}">
           ${manOn ? "🔥" : "✋"} Handmatig verwarmen &nbsp;<span style="font-size:0.75rem;opacity:0.85;">${manOn ? "● AAN" : "○ UIT"}</span>
         </button>`;
       })() : ""}
-      <div class="dhw-switches">${switchHtml}</div>
-    </ha-card>`;
-
-    this.querySelectorAll(".sw-btn").forEach(btn =>
-      btn.addEventListener("click", () => this._toggleSwitch(btn.dataset.entity))
-    );
-    const manBtn = this.querySelector("#manual-toggle-btn");
-    if (manBtn) manBtn.addEventListener("click", () => this._toggleSwitch(c.manual_switch));
+      <div class="dhw-switches">${switchHtml}</div>`);
   }
 
   static getStubConfig() {
     return {
       type: "custom:heatpump-dhw-card",
       title: "Warmtepomp Boiler",
-      temp_sensor: "sensor.dhw_boiler_temp",
-      mode_sensor: "sensor.dhw_active_mode",
-      status_sensor: "sensor.dhw_status_text",
-      power_sensor: "sensor.dhw_power_w",
-      session_kwh_sensor: "sensor.dhw_session_kwh",
-      session_cost_sensor: "sensor.dhw_session_cost",
-      next_heating_sensor: "sensor.dhw_next_heating",
+      temp_sensor: "sensor.heat_pump_dhw_boiler_temperatuur",
+      mode_sensor: "sensor.heat_pump_dhw_actieve_modus",
+      status_sensor: "sensor.heat_pump_dhw_status",
+      power_sensor: "sensor.heat_pump_dhw_huidig_vermogen",
+      session_kwh_sensor: "sensor.heat_pump_dhw_sessie_energie",
+      session_cost_sensor: "sensor.heat_pump_dhw_sessie_kosten",
+      next_heating_sensor: "sensor.heat_pump_dhw_volgende_verwarming",
       price_forecast_sensor: "sensor.dynamic_electricity_price",
       target_temp_sensor: "",
-      solar_switch: "switch.dhw_solar_mode",
-      price_switch: "switch.dhw_price_mode",
-      boost_switch: "switch.dhw_boost_mode",
-      vacation_switch: "switch.dhw_on_vacation",
-      legionella_switch: "switch.dhw_legionella_mode",
-      manual_switch: "",
+      solar_switch: "switch.heat_pump_dhw_zonne_energie_modus",
+      price_switch: "switch.heat_pump_dhw_schema_prijs_modus",
+      boost_switch: "switch.heat_pump_dhw_boost_modus",
+      vacation_switch: "switch.heat_pump_dhw_op_vakantie",
+      legionella_switch: "switch.heat_pump_dhw_legionella_preventie",
+      manual_switch: "switch.heat_pump_dhw_handmatig_verwarmen",
     };
   }
 }
