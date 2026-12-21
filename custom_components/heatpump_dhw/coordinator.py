@@ -5,7 +5,7 @@ import json
 import logging
 import math
 from datetime import datetime, timedelta, time as dt_time, timezone
-from statistics import mean, median
+from statistics import harmonic_mean, mean, median
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -1161,9 +1161,12 @@ class DHWCoordinator(DataUpdateCoordinator):
         """Return heat loss rate (°C/h) at given water temperature."""
         ambient = ambient_temp if ambient_temp is not None else DEFAULT_AMBIENT_TEMP
         if self._loss_samples:
-            # Median, not mean: an idle window with a shower in it reads as a
-            # 3-4× loss rate and would drag the mean up for the next 10 windows.
-            k = median(self._loss_samples)
+            # Every window is the same drop, so the harmonic mean is the total drop
+            # over the total time. The sensor needs that: one in four degrees reads
+            # twice as fast as the others. The median jumped between those two, 0.24
+            # to 0.49 °C/h on a tank that loses 0.30, and the plain mean counts each
+            # fast window as much as a slow one that took twice as long.
+            k = harmonic_mean(self._loss_samples)
         else:
             # Default k derived from configured flat rate at 55°C reference
             default_rate = float(self._opt(OPT_TANK_LOSS_RATE, DEFAULT_TANK_LOSS_RATE))

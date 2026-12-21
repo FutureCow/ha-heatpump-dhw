@@ -684,11 +684,17 @@ def stirred_stop(rig):
     return r
 
 
-def stand(r, minutes, temp, fall=lambda minute: 0.0):
+def kinked(temp):
+    """The Airwell's sensor: around 48.5, 52.5 °C and so on it moves twice as fast as elsewhere."""
+    cycles, above = divmod(temp, 4)
+    return 4 * cycles + (1.75 * above if above < 4 / 7 else 1 + 0.875 * (above - 4 / 7))
+
+
+def stand(r, minutes, temp, fall=lambda minute: 0.0, sensor=lambda temp: temp):
     """Leave the tank alone: it cools towards 18 °C, plus `fall`, read in 0.1 °C steps."""
     for minute in range(minutes):
         temp -= K * (temp - 18) / 60 + fall(minute)
-        r.set(temp=round(temp, 1), power=2)
+        r.set(temp=round(sensor(temp), 1), power=2)
         r.tick()
     return temp
 
@@ -710,6 +716,14 @@ def test_cold_water_creeping_up_after_a_draw_off_is_not_standing_loss(rig):
     temp = stand(r, 10, temp, lambda minute: 0.3)
     stand(r, 480, temp, lambda minute: 0.65 / 60)
     assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.1)
+
+
+def test_kinks_in_the_sensor_even_out_in_the_learned_loss(rig):
+    """One in four degrees reads as 0.5 °C/h, the others as 0.25, on a tank that loses
+    0.30. The median jumped between the two: 0.24 to 0.49 °C/h within ten days."""
+    r = stirred_stop(rig)
+    stand(r, 1080, 53.7, settling, kinked)
+    assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.05)
 
 
 def test_losses_learned_with_draw_offs_in_them_are_dropped_once(rig):
