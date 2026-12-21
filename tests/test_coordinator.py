@@ -385,3 +385,16 @@ def test_vacation_heats_as_soon_as_the_tank_drops_below_its_minimum(rig):
     r.c.vacation_active = True
     starts, temp = simulate(r, 120, 24.5)
     assert starts == 1 and not r.on and temp > 25 + 3
+
+
+# 17. Pump switched on outside the integration
+
+def test_pump_switched_on_outside_the_integration_starts_a_new_session(rig):
+    r = running_price_session(rig)
+    r.set(switch="off")
+    r.tick(2)
+    r.skip(days=2)
+    r.set(switch="on", temp=54.2)
+    r.tick(3)
+    assert r.c._session_start >= CLOCK[0] - timedelta(minutes=5)
+    assert not r.c._heat_up_samples

@@ -572,7 +572,7 @@ class DHWCoordinator(DataUpdateCoordinator):
         ambient_temp = self._ambient_temp(outside_temp)
         meter_kwh = self._usable_meter(meter_kwh, now)
         self._init_meter_baselines(meter_kwh)
-        self._sync_switch_state(now)
+        self._sync_switch_state(now, boiler_temp, meter_kwh)
         await self._refresh_sunny_forecast(now)
 
         desired_mode, desired_temp = self._decide_mode(
@@ -689,7 +689,9 @@ class DHWCoordinator(DataUpdateCoordinator):
                 )
             setattr(self, start_attr, meter_kwh)
 
-    def _sync_switch_state(self, now: datetime) -> None:
+    def _sync_switch_state(
+        self, now: datetime, boiler_temp: float | None, meter_kwh: float | None
+    ) -> None:
         """Sync self._heating with the actual hardware switch state.
 
         Detects external changes (defrost, manual override, power loss) and
@@ -707,12 +709,32 @@ class DHWCoordinator(DataUpdateCoordinator):
             )
             self._heating = actual_on
             self._last_switch_time = now
-            # Restore session start after HA restart so session tracking continues
-            if actual_on and self._session_start is None:
-                self._session_start = now
-                # _session_start_temp is already restored from storage in async_setup
+            # Switched on from outside: a session of its own. A session that is
+            # still running after a restart is restored with `heating` and never
+            # gets here. Carrying on with the last one, which is never cleared,
+            # booked a heat-up of 2928 minutes and its COP figures.
+            if actual_on:
+                self._begin_session(now, boiler_temp, meter_kwh, None)
             if not actual_on:
                 self._applied_mode = MODE_IDLE
+
+    def _begin_session(
+        self,
+        now: datetime,
+        boiler_temp: float | None,
+        meter_kwh: float | None,
+        target_temp: float | None,
+    ) -> None:
+        """Start tracking a heating session from this moment."""
+        self._session_start = now
+        self._session_start_temp = boiler_temp
+        self._session_start_meter = meter_kwh
+        self._energy_meter_prev = meter_kwh
+        self._last_session = {"running_kwh": 0.0, "running_cost": 0.0, "thermal_kwh": 0.0}
+        self._session_notified = False
+        self._session_target_temp = target_temp
+        self._thermal_ref_temp = boiler_temp
+        self._draw_off = False
 
     def _handle_period_resets(self, meter_kwh: float | None, now: datetime) -> None:
         """Reset monthly/yearly accumulators on rollover and sync kWh with the live meter."""
@@ -1884,15 +1906,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 await self._set_target_temp(desired_temp)
                 await self._turn_on_heatpump()
                 await self._set_eheater(mode == MODE_BOOST, desired_temp)
-                self._session_start = now
-                self._session_start_temp = boiler_temp
-                self._session_start_meter = meter_kwh
-                self._energy_meter_prev = meter_kwh
-                self._last_session = {"running_kwh": 0.0, "running_cost": 0.0, "thermal_kwh": 0.0}
-                self._session_notified = False
-                self._session_target_temp = desired_temp
-                self._thermal_ref_temp = boiler_temp
-                self._draw_off = False
+                self._begin_session(now, boiler_temp, meter_kwh, desired_temp)
                 log = _LOGGER.debug if mode == MODE_ANTI_BLOCK else _LOGGER.info
                 log("DHW: start heating mode=%s target=%.1f°C", mode, desired_temp)
                 await self._notify(f"Boiler verwarming gestart ({mode}), doel: {desired_temp:.0f}°C")
