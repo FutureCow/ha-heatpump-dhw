@@ -1,7 +1,8 @@
 """One test per way the controller has misbehaved, or could."""
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from conftest import CLOCK, CURVE
 
@@ -482,3 +483,24 @@ def test_shower_warning_counts_the_start_up_lag(rig):
     r = with_lag(rig, 55, 47, hour=16, options={"price_threshold_eur": 0.1}, showers=[("17:00", 50)])
     r.tick()
     assert [n for n in r.notifications if "niet op tijd warm" in n]
+
+
+# 20. Summer time: on 28 March 2027 the clock jumps from 02:00 to 03:00
+
+AMSTERDAM = ZoneInfo("Europe/Amsterdam")
+
+
+def test_time_to_a_shower_across_the_switch_to_summer_time(rig, clock):
+    r = rig(54, showers=[("17:00", 50)])
+    clock[0] = datetime(2027, 3, 28, 0, 30, tzinfo=AMSTERDAM)
+    (shower, _), *_ = r.c._upcoming_showers(clock[0], r.entry.options["shower_schedules"], 55)
+    assert shower - clock[0] == timedelta(hours=15, minutes=30)
+
+
+def test_shower_warning_across_the_switch_to_summer_time(rig, clock):
+    """At 01:40 a 03:00 shower is 20 minutes away, not 80: 31 minutes of heating is too late."""
+    r = rig(47, showers=[("03:00", 50)], price=False)
+    clock[0] = datetime(2027, 3, 28, 1, 40, tzinfo=AMSTERDAM)
+    r.c._last_pump_run = clock[0]
+    r.tick()
+    assert [n for n in r.notifications if "niet op tijd warm voor 03:00" in n]

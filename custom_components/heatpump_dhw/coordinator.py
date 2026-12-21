@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from datetime import datetime, timedelta, time as dt_time
+from datetime import datetime, timedelta, time as dt_time, timezone
 from statistics import mean, median
 from typing import Any
 
@@ -1268,7 +1268,13 @@ class DHWCoordinator(DataUpdateCoordinator):
     def _upcoming_showers(
         self, now: datetime, schedules: list[dict], normal_temp: float, hours: int = 48
     ) -> list[tuple[datetime, float]]:
-        """Return upcoming shower (shower_dt, required_temp) pairs sorted by deadline."""
+        """Return upcoming shower (shower_dt, required_temp) pairs sorted by deadline.
+
+        shower_dt is in UTC. Two datetimes with the same tzinfo subtract as wall
+        clock times, so on the night summer or winter time starts the time left
+        to a shower was an hour off; with UTC on one side Python subtracts real
+        time. Convert back to local time for anything that is displayed.
+        """
         upcoming: list[tuple[datetime, float]] = []
         for sched in schedules:
             days = sched.get("days", list(range(7)))
@@ -1278,7 +1284,9 @@ class DHWCoordinator(DataUpdateCoordinator):
                 candidate = now + timedelta(days=day_offset)
                 if candidate.weekday() not in days:
                     continue
-                shower_dt = datetime.combine(candidate.date(), shower_time, tzinfo=now.tzinfo)
+                shower_dt = datetime.combine(
+                    candidate.date(), shower_time, tzinfo=now.tzinfo
+                ).astimezone(timezone.utc)
                 if shower_dt <= now:
                     continue
                 if (shower_dt - now).total_seconds() / 3600 > hours:
@@ -1869,10 +1877,10 @@ class DHWCoordinator(DataUpdateCoordinator):
                 else:
                     fallback = shower_dt - timedelta(minutes=heat_up_preheat + 10)
                     if fallback > now:
-                        candidates.append(fallback)
+                        candidates.append(fallback.astimezone(now.tzinfo))
 
             # Phase 2: final push to required_temp within 12h window
-            phase2_start = max(now, shower_dt - timedelta(hours=12))
+            phase2_start = max(now, (shower_dt - timedelta(hours=12)).astimezone(now.tzinfo))
             if phase2_start < shower_dt - timedelta(minutes=heat_up_required):
                 slots2 = self._planned_slots_for_deadline(
                     phase2_start, shower_dt,
@@ -1885,7 +1893,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 else:
                     fallback = shower_dt - timedelta(minutes=heat_up_required + 10)
                     if fallback > now:
-                        candidates.append(fallback)
+                        candidates.append(fallback.astimezone(now.tzinfo))
 
         # Topping up on price runs next to the shower plan and often comes first
         future = [s for s in self._price_fallback_slots(now, boiler_temp, normal_temp) if s > now]
@@ -1943,7 +1951,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                     all_slots.add(slot)
 
             # Phase 2: final-push slots within 12h window
-            phase2_start = max(now, shower_dt - timedelta(hours=12))
+            phase2_start = max(now, (shower_dt - timedelta(hours=12)).astimezone(now.tzinfo))
             if phase2_start < shower_dt - timedelta(minutes=heat_up_required):
                 for slot in self._planned_slots_for_deadline(phase2_start, shower_dt,
                     self._lift_target(boiler_temp, required_temp, normal_temp), boiler_temp):
@@ -2306,29 +2314,21 @@ class DHWCoordinator(DataUpdateCoordinator):
         normal_temp = self._opt(OPT_NORMAL_TEMP, DEFAULT_NORMAL_TEMP)
         schedules = self.entry.options.get(CONF_SHOWER_SCHEDULES, [])
 
-        for sched in schedules:
-            days = sched.get("days", list(range(7)))
-            if now.weekday() not in days:
-                continue
+        # Warning window: 10–90 min before the shower. _upcoming_showers counts
+        # real time, and a shower just after midnight is on the next day's list.
+        in_window = {
+            shower_dt.isoformat(): (shower_dt, required_temp)
+            for shower_dt, required_temp in self._upcoming_showers(now, schedules, normal_temp, hours=2)
+            if 10 < (shower_dt - now).total_seconds() / 60 < 90
+        }
+        self._shower_warning_sent &= set(in_window)
 
-            shower_time = dt_time.fromisoformat(sched.get("time", "07:30"))
-            required_temp = sched.get("temp", normal_temp)
-            shower_dt = now.replace(
-                hour=shower_time.hour, minute=shower_time.minute, second=0, microsecond=0
-            )
-            if shower_dt < now:
-                shower_dt += timedelta(days=1)
-
-            minutes_until = (shower_dt - now).total_seconds() / 60
-            key = shower_dt.isoformat()
-
-            # Warning window: 10–90 min before shower
-            if not (10 < minutes_until < 90):
-                self._shower_warning_sent.discard(key)
-                continue
-
+        for key, (shower_dt, required_temp) in in_window.items():
             if key in self._shower_warning_sent:
                 continue
+
+            minutes_until = (shower_dt - now).total_seconds() / 60
+            shower_time = shower_dt.astimezone(now.tzinfo)
 
             heat_up_min = (
                 self._startup_lag_minutes(now, self._heating)
