@@ -1231,18 +1231,23 @@ class DHWCoordinator(DataUpdateCoordinator):
             return []
         step = timedelta(minutes=slot_minutes)
 
-        if consecutive and n_slots > 1:
+        if consecutive and n > 1:
+            # n, not n_slots: with less time left than the heat-up needs, the
+            # block is what remains. Asking for more found no block at all, and
+            # then the tank was not heated.
             best: list[datetime] = []
             best_cost = float("inf")
-            for i in range(len(prices) - n_slots + 1):
-                block = prices[i : i + n_slots]
-                if any(block[j + 1][0] - block[j][0] != step for j in range(n_slots - 1)):
+            for i in range(len(prices) - n + 1):
+                block = prices[i : i + n]
+                if any(block[j + 1][0] - block[j][0] != step for j in range(n - 1)):
                     continue
                 total = sum(p for _, p in block)
                 if total < best_cost:
                     best_cost = total
                     best = [t for t, _ in block]
-            return best
+            if best:
+                return best
+            # A gap in the feed leaves no block of n: plan as without the option.
 
         if slot_minutes >= 60:
             return sorted(t for t, _ in sorted(prices, key=lambda x: x[1])[:n])

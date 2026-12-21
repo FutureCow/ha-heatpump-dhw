@@ -325,3 +325,17 @@ def test_planned_heating_ends_a_quarter_hour_before_the_shower(rig):
     now = CLOCK[0]
     slots, minutes = r.c._plan_for_deadline(now, now.replace(hour=17), 51.0, 47.0)
     assert slots and max(slots) + timedelta(minutes=minutes) <= now.replace(hour=16, minute=45)
+
+
+# 13. Consecutive block
+
+def test_consecutive_block_takes_what_is_left_when_the_window_is_short(rig):
+    r = rig(47)
+    prices = [(CLOCK[0] + timedelta(minutes=15 * q), 0.3) for q in range(3)]
+    assert r.c._select_slots(prices, 5, 15, consecutive=True, running=False) == [t for t, _ in prices]
+
+
+def test_consecutive_block_falls_back_to_loose_slots_across_a_gap_in_the_feed(rig):
+    r = rig(47)
+    prices = [(CLOCK[0] + timedelta(minutes=15 * q), 0.3) for q in (0, 1, 2, 4, 5)]
+    assert len(r.c._select_slots(prices, 4, 15, consecutive=True, running=False)) == 4
