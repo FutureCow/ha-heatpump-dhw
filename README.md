@@ -272,6 +272,12 @@ Alle onderstaande opties zijn instelbaar via **Instellingen → Integraties → 
 >
 > Die wachttijd hoort bij koud water onder de sensor. Is er sinds de vorige sessie niets getapt, dan is de tank nog doorgeroerd en reageert de sensor binnen enkele minuten. Een herstart telt dan geen opstarttijd, en zo'n start meet hij ook niet. Tappen herkent hij aan een daling die groter is dan het stilstandsverlies plus 1 °C.
 
+> **Warmteverlies:** het stilstandsverlies leert hij alleen van een doorgeroerde tank, dus na een stop waarbij de warmte de sensor bereikte en er sindsdien niets getapt is. Na een douche kruipt het koude water onder de sensor omhoog: de sensor zakt dan uren 0,6–0,7 °C/u, terwijl de tank zelf zo'n 0,2 °C/u verliest. Het meten begint een uur na de stop, want direct na een stop zakt de sensor ongeveer 0,5 °C terwijl het water tot rust komt. Een meting loopt van de ene sensorstap tot de stap 0,5 °C lager, en telt mee als de tank een half uur later nog doorgeroerd is. De mediaan van de laatste 10 metingen staat in de sensor "Gemeten warmteverlies tank", bij de normale temperatuur.
+
+> **COP:** de warmte die de tanksensor ziet (stijging plus stilstandsverlies), gedeeld door de stroom in dezelfde minuten. Minuten waarin de sensor de warmte niet kan zien, tellen aan beide kanten niet mee. Dat zijn tapbeurten tijdens het verwarmen en de opstarttijd, waarin de warmte in het koude water onder de sensor gaat. De sessie-COP verschijnt vanaf 0,3 kWh getelde stroom, de maand- en jaar-COP vanaf 0,5 kWh. Met één tanksensor blijft het een benadering: na een grote tapbeurt staat de tank in lagen, en dan valt de COP van de sessie daarna te hoog uit.
+
+> **Kosten:** de stroom maal de prijs van dat moment. Valt de prijssensor weg, dan telt de laatst bekende prijs, ook na een herstart.
+
 ### Vakantie modus
 
 | Instelling | Standaard | Beschrijving |
