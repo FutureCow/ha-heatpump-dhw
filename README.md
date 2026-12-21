@@ -201,16 +201,16 @@ legionella_switch: switch.heat_pump_dhw_legionella_preventie
 
 ### Prijsgrafiek
 
-De grafiek toont de komende uren op basis van de `price_forecast_sensor`. De slot-grootte (15/30/60 min) wordt automatisch herkend.
+De grafiek toont de komende 24 uur op basis van de `price_forecast_sensor`, of korter als de prijzen nog niet zo ver bekend zijn. De slot-grootte (15/30/60 min) wordt automatisch herkend.
 
 | Element | Betekenis |
 |---------|-----------|
+| Eerste staaf | Huidig uur/kwartier |
 | Groene staaf | Goedkoop uur/kwartier |
+| Oranje staaf | Uur/kwartier met een prijs ertussenin |
 | Rode staaf | Duur uur/kwartier |
-| **▼** groen driehoekje | Goedkoopste N slots — hier plant de integratie de verwarming |
-| Oranje ring | Huidig slot, boiler is actief aan het verwarmen |
-| Grijze ring | Huidig slot, boiler staat op standby |
-| 🔥 vlammetje | Volgende geplande verwarmingsmoment |
+| Lichte achtergrond achter een staaf | Hier plant de integratie de verwarming (alleen met `next_heating_sensor`) |
+| Bedragen rechtsboven | Laagste en hoogste prijs in de grafiek |
 
 ## Alle instellingen (drempelwaarden & opties)
 
