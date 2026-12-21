@@ -288,7 +288,7 @@ De integratie berekent automatisch wanneer het voorverwarmen moet starten op bas
 
 ## Vakantie modus
 
-De vakantie modus houdt de boiler op een minimale temperatuur (standaard 40°C) bij afwezigheid. Er zijn twee schakelaars:
+De vakantie modus houdt de boiler op een minimale temperatuur (standaard 40°C) bij afwezigheid. Zakt de tank onder het minimum, dan verwarmt hij tot een paar graden erboven: minstens 4 °C, of de boiler activeringsdrempel als die groter is. Er zijn twee schakelaars:
 
 ### Schakelaar 1 — "Vakantie modus" (`switch.dhw_vacation_mode`)
 Zet de automatische afwezigheidsdetectie aan of uit. Als een aanwezigheid-sensor is ingesteld en deze geeft langer dan de ingestelde drempel (standaard 24 uur) `off`/`not_home` aan, gaat "Op vakantie" automatisch aan. Als deze schakelaar uit staat, wordt er nooit automatisch vakantie modus geactiveerd.

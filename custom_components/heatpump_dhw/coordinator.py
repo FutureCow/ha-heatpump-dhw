@@ -1701,10 +1701,16 @@ class DHWCoordinator(DataUpdateCoordinator):
             if result is not None:
                 return result
 
-        # 7. Vacation — hold minimum temperature
+        # 7. Vacation — hold minimum temperature. Starts as soon as the tank drops
+        # below it and heats a dead band above it. Aiming at the minimum itself
+        # put the start a setpoint offset lower: 20 °C for a minimum of 25.
         if self._vacation_active:
-            if self._wants_heat(boiler_temp, min_temp, MODE_VACATION):
-                return MODE_VACATION, min_temp
+            hold_to = min_temp + max(MIN_LIFT_C + TEMP_HYSTERESIS, self._effective_hysteresis())
+            if self._heating and self._active_mode == MODE_VACATION:
+                if boiler_temp is None or boiler_temp < hold_to - TEMP_HYSTERESIS:
+                    return MODE_VACATION, hold_to
+            elif boiler_temp is not None and boiler_temp < min_temp:
+                return MODE_VACATION, hold_to
 
         return MODE_IDLE, normal_temp
 
@@ -2281,7 +2287,8 @@ class DHWCoordinator(DataUpdateCoordinator):
             leg_temp = self._opt(OPT_LEGIONELLA_TEMP, DEFAULT_LEGIONELLA_TEMP)
             return f"Legionella preventie → {leg_temp:.0f}°C"
         if mode == MODE_VACATION:
-            return f"Vakantie — minimum {desired_temp:.0f}°C{outside}" if desired_temp else f"Vakantie{outside}"
+            min_temp = self._opt(OPT_VACATION_MIN_TEMP, DEFAULT_VACATION_MIN_TEMP)
+            return f"Vakantie — minimum {min_temp:.0f}°C{target}{outside}"
         if mode == MODE_MANUAL:
             return f"Handmatig aan{target}{outside}"
         if mode == MODE_ANTI_BLOCK:

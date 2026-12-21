@@ -376,3 +376,12 @@ def test_legionella_switched_off_during_a_run_is_cancelled(rig, caplog):
     r.c.legionella_mode_enabled = True
     r.tick()
     assert not warnings(caplog)
+
+
+# 16. Vacation minimum
+
+def test_vacation_heats_as_soon_as_the_tank_drops_below_its_minimum(rig):
+    r = rig(24.5, options={"vacation_min_temp": 25}, price=False)
+    r.c.vacation_active = True
+    starts, temp = simulate(r, 120, 24.5)
+    assert starts == 1 and not r.on and temp > 25 + 3
