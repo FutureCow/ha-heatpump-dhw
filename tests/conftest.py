@@ -110,6 +110,7 @@ class Rig:
         }
         self.setpoints = []
         self.weather = []
+        self.notifications = []
         self.hass = types.SimpleNamespace(
             states=types.SimpleNamespace(get=self.sensors.get),
             services=types.SimpleNamespace(async_call=self._call),
@@ -125,6 +126,7 @@ class Rig:
                 "boiler_temp_sensor": "temp", "heatpump_switch": "switch", "target_temp_entity": "setpoint",
                 "dynamic_price_sensor": "price", "power_sensor": "power", "pv_surplus_sensor": "surplus",
                 "energy_meter_sensor": "meter", "weather_entity": "weather.home", "eheater_switch": "eheater",
+                "notify_service": "notify.phone",
             },
             options={
                 "normal_temp": 55, "boiler_setpoint_offset": 5,
@@ -134,9 +136,11 @@ class Rig:
         )
         self.restart()
 
-    async def _call(self, _domain, service, data, **_kwargs):
+    async def _call(self, domain, service, data, **_kwargs):
         entity = data.get("entity_id")
-        if service in ("turn_on", "turn_off"):
+        if domain == "notify":
+            self.notifications.append(data["message"])
+        elif service in ("turn_on", "turn_off"):
             self.sensors[entity] = State(service[5:])
         elif service == "set_value":
             self.sensors[entity] = State(data["value"], **self.sensors[entity].attributes)
@@ -157,6 +161,15 @@ class Rig:
         self.sensors["price"] = State(0.3, forecast=[
             {"datetime": (start + timedelta(hours=h)).isoformat(), "electricity_price": int(by_hour(h) * 1e7)}
             for h in range(48)
+        ])
+
+    def quarter_prices(self, price_at):
+        """Zonneplan's quarter-hourly feed; price_at gets the start of each quarter."""
+        start = datetime(2026, 12, 20, 0, tzinfo=TZ)
+        quarters = (start + timedelta(minutes=15 * q) for q in range(192))
+        self.sensors["price"] = State(0.3, forecast=[
+            {"start_date": t.isoformat(), "price_tax_included": {"amount": int(price_at(t) * 1e7)}}
+            for t in quarters
         ])
 
     @property

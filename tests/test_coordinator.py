@@ -1,5 +1,6 @@
 """One test per way the controller has misbehaved, or could."""
 import asyncio
+from datetime import timedelta
 
 from conftest import CLOCK, CURVE
 
@@ -314,3 +315,13 @@ def test_shower_slots_before_the_top_up_stay_visible(rig):
     data = r.tick()
     assert data["planned_heating_slots"][0][11:13] < "17"
     assert data["next_heating"] is None or data["next_heating"][11:13] < "17"
+
+
+# 12. Margin before the shower
+
+def test_planned_heating_ends_a_quarter_hour_before_the_shower(rig):
+    r = rig(47, hour=14, showers=[("17:00", 50)])
+    r.quarter_prices(lambda t: 0.20 if t.hour == 16 and t.minute >= 15 else 0.40)
+    now = CLOCK[0]
+    slots, minutes = r.c._plan_for_deadline(now, now.replace(hour=17), 51.0, 47.0)
+    assert slots and max(slots) + timedelta(minutes=minutes) <= now.replace(hour=16, minute=45)

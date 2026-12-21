@@ -1298,10 +1298,12 @@ class DHWCoordinator(DataUpdateCoordinator):
             return None
         slot_minutes = self._detect_slot_minutes(prices)
         current_slot = self._to_local_slot(now, now.tzinfo, slot_minutes)
+        # A slot counts from its start, so its own length goes before the buffer:
+        # measured from the start alone, the last quarter ended on the deadline.
         feasible = [
             (t, p) for t, p in prices
             if self._to_local_slot(t, now.tzinfo, slot_minutes) >= current_slot
-            and t + timedelta(minutes=DEADLINE_BUFFER_MINUTES) <= shower_dt
+            and t + timedelta(minutes=slot_minutes + DEADLINE_BUFFER_MINUTES) <= shower_dt
         ]
         if not feasible:
             return None
