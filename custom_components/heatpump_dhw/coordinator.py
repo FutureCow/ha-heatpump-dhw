@@ -69,6 +69,9 @@ from .const import (
     MIN_CYCLE_MINUTES,
     MIN_HEAT_UP_SAMPLE_MINUTES,
     DRAW_OFF_DROP_C,
+    LOSS_CONFIRM_MINUTES,
+    LOSS_SETTLE_MINUTES,
+    LOSS_WINDOW_DROP_C,
     MIN_PERIOD_COP_KWH,
     MIN_SESSION_COP_KWH,
     STARTUP_LAG_MAX_MINUTES,
@@ -235,9 +238,12 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._yearly_thermal_kwh: float = 0.0
         self._yearly_heating_kwh: float = 0.0
 
-        # For auto-learning heat loss rate
-        self._last_idle_temp: float | None = None
-        self._last_idle_time: datetime | None = None
+        # Standing-loss window, see _learn_heat_loss: the reading it starts at and
+        # when, with no time yet while it waits for the first step down. A finished
+        # window waits in _loss_pending, (end, k), until it is confirmed.
+        self._loss_window_temp: float | None = None
+        self._loss_window_start: datetime | None = None
+        self._loss_pending: tuple[datetime, float] | None = None
 
         # Mode switches — toggled by switch entities
         self.solar_mode_enabled: bool = True
@@ -902,39 +908,51 @@ class DHWCoordinator(DataUpdateCoordinator):
 
         Storing k instead of a raw °C/h rate corrects for the temperature dependency
         of heat loss (Newton's law of cooling): loss ∝ (T_water − T_ambient).
+
+        Only a stirred tank shows its standing loss. After a draw-off the cold water
+        below the sensor creeps up: the reading fell 0.6-0.7 °C/h for hours while the
+        tank lost about 0.2, and the learned loss went from 0.38 to 1.04 °C/h in one
+        night. So learning waits for a stop that left the tank stirred, and for the
+        settling after it (LOSS_SETTLE_MINUTES). A window runs from one step down of
+        the reading to the step LOSS_WINDOW_DROP_C lower, and counts once the tank
+        is still stirred LOSS_CONFIRM_MINUTES later.
         """
-        if self._heating:
-            # Pump started: invalidate the idle baseline so the next measurement
-            # starts fresh after the heating session ends.
-            self._last_idle_temp = None
-            self._last_idle_time = None
+        if self._heating or self._mixed_at is None:
+            self._loss_window_temp = None
+            self._loss_window_start = None
+            self._loss_pending = None
             return
         if boiler_temp is None:
-            # Sensor temporarily unavailable — preserve the idle baseline so a
-            # brief network blip doesn't discard hours of measurement data.
+            # Sensor temporarily unavailable — keep the window so a brief network
+            # blip doesn't discard hours of measurement.
             return
-
-        if self._last_idle_temp is None:
-            self._last_idle_temp = boiler_temp
-            self._last_idle_time = now
+        if self._loss_pending and now - self._loss_pending[0] >= timedelta(minutes=LOSS_CONFIRM_MINUTES):
+            self._loss_samples.append(self._loss_pending[1])
+            del self._loss_samples[:-HEAT_UP_SAMPLE_SIZE]
+            self._loss_pending = None
+        if now - self._mixed_at[0] < timedelta(minutes=LOSS_SETTLE_MINUTES):
             return
-
-        elapsed_hours = (now - self._last_idle_time).total_seconds() / 3600
-        if elapsed_hours >= 0.5:
-            drop = self._last_idle_temp - boiler_temp
-            if drop > 0:
-                rate = drop / elapsed_hours  # °C/h at current temperatures
-                avg_temp = (self._last_idle_temp + boiler_temp) / 2
-                ambient = ambient_temp if ambient_temp is not None else DEFAULT_AMBIENT_TEMP
-                delta_t = avg_temp - ambient
-                if delta_t > 5.0:  # only normalise when ΔT is meaningful
-                    k = rate / delta_t  # °C/h per °C ΔT
-                    if 0.001 <= k <= 0.15:  # sanity: ~0.04 typical well-insulated tank
-                        self._loss_samples.append(k)
-                        if len(self._loss_samples) > HEAT_UP_SAMPLE_SIZE:
-                            self._loss_samples.pop(0)
-            self._last_idle_temp = boiler_temp
-            self._last_idle_time = now
+        if self._loss_window_temp is None:
+            self._loss_window_temp = boiler_temp
+            return
+        if self._loss_window_start is None:
+            if boiler_temp < self._loss_window_temp:
+                self._loss_window_temp = boiler_temp
+                self._loss_window_start = now
+            return
+        # The sensor reports float32 values such as 49.2999992370605.
+        drop = round(self._loss_window_temp - boiler_temp, 2)
+        if drop < LOSS_WINDOW_DROP_C:
+            return
+        hours = (now - self._loss_window_start).total_seconds() / 3600
+        ambient = ambient_temp if ambient_temp is not None else DEFAULT_AMBIENT_TEMP
+        delta_t = (self._loss_window_temp + boiler_temp) / 2 - ambient
+        if delta_t > 5.0:  # only normalise when ΔT is meaningful
+            k = drop / hours / delta_t  # °C/h per °C ΔT
+            if 0.001 <= k <= 0.15:  # sanity: ~0.007 measured on a 200 L tank in an attic
+                self._loss_pending = (now, k)
+        self._loss_window_temp = boiler_temp
+        self._loss_window_start = now
 
     def _learn_heat_rate_curve(self, boiler_temp: float | None, now: datetime) -> None:
         """Measure heating rate (°C/h) as a function of water temperature.

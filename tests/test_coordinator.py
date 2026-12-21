@@ -599,3 +599,49 @@ def test_session_cop_waits_until_it_means_something(rig):
     final = seen[-1]
     assert all(cop is None for cop in seen[:61])
     assert all(final / 2 <= cop <= final * 2 for cop in seen if cop is not None)
+
+
+# 22. Standing loss: learned from a stirred tank only
+
+K = 0.007  # °C/h per °C above the 18 °C around the tank: 0.26 °C/h at 55 °C
+
+
+def settling(minute):
+    """Right after a stop the stirred water settles: the reading falls 0.5 °C in half an hour."""
+    return 0.5 / 30 if minute < 30 else 0.0
+
+
+def stirred_stop(rig):
+    """A manual run to 54 °C: its heat reaches the sensor and nothing is drawn off."""
+    r = rig(52, price=False)
+    metered_run(r, lag=0, temp=52.0)
+    assert not r.on and r.c._mixed_at is not None
+    return r
+
+
+def stand(r, minutes, temp, fall=lambda minute: 0.0):
+    """Leave the tank alone: it cools towards 18 °C, plus `fall`, read in 0.1 °C steps."""
+    for minute in range(minutes):
+        temp -= K * (temp - 18) / 60 + fall(minute)
+        r.set(temp=round(temp, 1), power=2)
+        r.tick()
+    return temp
+
+
+def test_standing_loss_is_learned_from_a_stirred_tank(rig):
+    """After a stop the reading falls 0.5 °C in half an hour while the stirred water
+    settles, and the Airwell reports in 0.1 °C steps: over half-hour windows those
+    read as either no loss at all or twice the real one."""
+    r = stirred_stop(rig)
+    stand(r, 270, 54.0, settling)
+    assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.1)
+
+
+def test_cold_water_creeping_up_after_a_draw_off_is_not_standing_loss(rig):
+    """After a shower the sensor fell 0.6-0.7 °C/h all night while the tank lost about
+    0.17 °C/h, and the learned loss went from 0.38 to 1.04 °C/h."""
+    r = stirred_stop(rig)
+    temp = stand(r, 270, 54.0, settling)
+    temp = stand(r, 10, temp, lambda minute: 0.3)
+    stand(r, 480, temp, lambda minute: 0.65 / 60)
+    assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.1)

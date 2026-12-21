@@ -174,6 +174,17 @@ MIN_HEAT_UP_SAMPLE_MINUTES = 15.0  # ignore "sessions" shorter than this in heat
 # Month/year COP is withheld below this much heating energy: early in a period a
 # single 0.1 kWh meter step moves the ratio by 20% or more.
 MIN_PERIOD_COP_KWH = 0.5
+# Standing loss is learned from a stirred tank only (see _learn_heat_loss).
+# After a stop the stirred water settles and the reading falls about 0.5 °C in
+# half an hour, which is not loss: learning starts this long after the stop.
+LOSS_SETTLE_MINUTES = 60
+# The Airwell reports in 0.1 °C steps, so half-hour windows read as no loss or
+# as twice the real one. A window runs from one step down to the step this far
+# below it, which times the fall to the minute.
+LOSS_WINDOW_DROP_C = 0.5
+# A window counts once the tank is still stirred this long after it ended: by
+# then a draw-off that began inside it has shown.
+LOSS_CONFIRM_MINUTES = 30
 # A session COP is shown from this much counted electricity. Right after the
 # start-up time, which counts on neither side, the meter's last 0.1 kWh step can
 # leave a few hundredths of a kWh to divide the heat by.
