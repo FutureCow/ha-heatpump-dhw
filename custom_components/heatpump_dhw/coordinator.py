@@ -70,6 +70,7 @@ from .const import (
     MIN_HEAT_UP_SAMPLE_MINUTES,
     DRAW_OFF_DROP_C,
     MIN_PERIOD_COP_KWH,
+    MIN_SESSION_COP_KWH,
     STARTUP_LAG_MAX_MINUTES,
     STARTUP_LAG_RISE_C,
     MODE_ANTI_BLOCK,
@@ -2268,11 +2269,14 @@ class DHWCoordinator(DataUpdateCoordinator):
         if boiler_temp is not None:
             rise = self._counted_rise(boiler_temp)
             self._watch_for_first_rise(boiler_temp, now)
-            if self._draw_off:
-                # Heat delivered while water is drawn off leaves with that water
-                # and cannot be measured with one sensor, so these minutes are
-                # kept out of the COP on both sides. The meter only moves in
-                # 0.1 kWh steps, so the share is taken from the power reading.
+            if self._draw_off or not self._session_rise_seen:
+                # Heat the sensor cannot see is kept out of the COP on both sides:
+                # heat delivered while water is drawn off leaves with that water,
+                # and in the start-up time it goes into the cold water below the
+                # sensor. Counting that hour's electricity without its heat put a
+                # night session at a COP of 2.58 that ran at about 3. The meter
+                # only moves in 0.1 kWh steps, so the share is taken from the
+                # power reading.
                 excluded = (power_w or 0) * UPDATE_INTERVAL / 3_600_000
                 sess["cop_excluded_kwh"] = sess.get("cop_excluded_kwh", 0.0) + excluded
                 self._monthly_heating_kwh -= excluded
@@ -2286,7 +2290,7 @@ class DHWCoordinator(DataUpdateCoordinator):
                 self._yearly_thermal_kwh += delta_thermal
 
         cop_kwh = sess.get("running_kwh", 0.0) - sess.get("cop_excluded_kwh", 0.0)
-        if cop_kwh > 0 and sess.get("thermal_kwh", 0.0) > 0:
+        if cop_kwh >= MIN_SESSION_COP_KWH and sess.get("thermal_kwh", 0.0) > 0:
             sess["cop"] = round(sess["thermal_kwh"] / cop_kwh, 2)
 
         # Session complete when boiler reaches its target. While the pump goes on

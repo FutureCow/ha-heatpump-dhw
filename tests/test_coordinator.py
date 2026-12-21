@@ -4,6 +4,8 @@ import logging
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from conftest import CLOCK, CURVE
 
 
@@ -551,3 +553,49 @@ def test_shower_warning_across_the_switch_to_summer_time(rig, clock):
     r.c._last_pump_run = clock[0]
     r.tick()
     assert [n for n in r.notifications if "niet op tijd warm voor 03:00" in n]
+
+
+# 21. COP: only heat the tank sensor can see counts
+
+def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0):
+    """Manual run to 54 °C with the plug metering the pump. Returns the session COP after every minute.
+
+    The pump draws 360 W while the sensor sits still for `lag` minutes (it heats
+    the cold water below the sensor first), then 450 W while the sensor rises
+    0.1 °C a minute. With steps the meter reports in 0.1 kWh steps like the plug,
+    which still had `unreported` kWh from before the start to report.
+    """
+    r.c.manual_heat_enabled = True
+    meter, shown = 100.0 + unreported, 100.0
+    on_for, seen = 0, []
+    while not (on_for and not r.on):
+        watts = 2
+        if r.on:
+            on_for += 1
+            watts = 360 if on_for <= lag else 450
+            meter += watts / 60_000
+            temp += 0.1 if on_for > lag else 0.0
+        if not steps or meter - shown >= 0.1:
+            shown = meter
+        r.set(temp=round(temp, 1), power=watts, meter=round(shown, 4))
+        seen.append(r.tick()["session_cop"])
+    return seen
+
+
+def test_start_up_time_leaves_the_cop_as_it_is(rig):
+    """In the start-up time the pump heats the cold water below the sensor, heat the
+    sensor cannot see. Counting that hour's electricity without its heat put a night
+    session at a COP of 2.58 that ran at about 3."""
+    straight = metered_run(rig(45, price=False), lag=0)[-1]
+    lagging = metered_run(rig(45, price=False), lag=60)[-1]
+    assert straight and lagging == pytest.approx(straight, abs=0.01)
+
+
+def test_session_cop_waits_until_it_means_something(rig):
+    """The session COP read 0.3 to 0.7 for the first hour of every night session. And
+    the plug reports in 0.1 kWh steps: just after the start-up time only a few
+    hundredths of a kWh are left to divide the heat by."""
+    seen = metered_run(rig(45, price=False), lag=60, steps=True, unreported=0.08)
+    final = seen[-1]
+    assert all(cop is None for cop in seen[:61])
+    assert all(final / 2 <= cop <= final * 2 for cop in seen if cop is not None)
