@@ -298,9 +298,11 @@ class DHWCoordinator(DataUpdateCoordinator):
         # can't be energy-weighted and were ~20% high from the °C/kWh loss bug, so
         # they are dropped rather than migrated.
         self._cop_sessions = stored.get("cop_sessions", [])
-        # loss_samples stores normalised k values (°C/h per °C ΔT) since storage_version 2.
-        # Discard once on migration from the old raw °C/h format.
-        if stored.get("storage_version", 1) >= 2:
+        # loss_samples holds normalised k values (°C/h per °C ΔT) since storage_version
+        # 2, and since 3 none with a draw-off in it: up to 1.2.102 those were learned
+        # as standing loss, up to 1.29 °C/h on a tank that loses 0.30. Older samples
+        # are dropped once.
+        if stored.get("storage_version", 1) >= 3:
             self._loss_samples = stored.get("loss_samples", [])
         else:
             self._loss_samples = []
@@ -419,7 +421,7 @@ class DHWCoordinator(DataUpdateCoordinator):
             return
         await self._store.async_save(
             {
-                "storage_version": 2,
+                "storage_version": 3,
                 "heat_up_samples": self._heat_up_samples[-HEAT_UP_SAMPLE_SIZE:],
                 "cop_sessions": self._cop_sessions[-HEAT_UP_SAMPLE_SIZE:],
                 "loss_samples": self._loss_samples[-HEAT_UP_SAMPLE_SIZE:],

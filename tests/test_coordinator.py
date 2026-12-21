@@ -712,6 +712,23 @@ def test_cold_water_creeping_up_after_a_draw_off_is_not_standing_loss(rig):
     assert r.tick()["learned_loss_rate"] == pytest.approx(K * 37, rel=0.1)
 
 
+def test_losses_learned_with_draw_offs_in_them_are_dropped_once(rig):
+    """Up to 1.2.102 a draw-off was learned as standing loss, up to 1.29 °C/h. Carried
+    over, those samples would hide the real loss for days after the update."""
+    r = rig(52, price=False)
+    r.hass.stored["loss_samples"] = [0.028] * 10
+    r.restart()
+    assert r.tick()["learned_loss_rate"] is None
+
+
+def test_learned_standing_loss_survives_a_restart(rig):
+    r = stirred_stop(rig)
+    stand(r, 270, 54.0, settling)
+    learned = r.tick()["learned_loss_rate"]
+    r.restart()
+    assert learned and r.tick()["learned_loss_rate"] == learned
+
+
 def test_heating_on_after_a_shower_in_the_start_up_time_stirs_the_tank(rig):
     """On 12 and 20 December someone showered in the start-up time. Those sessions went on
     to 54 °C, but still counted as never having stirred the tank: nothing was learned."""
