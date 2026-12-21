@@ -9,6 +9,9 @@ from pathlib import Path
 import pytest
 
 sys.dont_write_bytecode = True
+# One loop for every tick: on Windows each new one takes a pair of network ports, and
+# with asyncio.run per simulated minute a few test runs used up all 16384 of them.
+LOOP = asyncio.new_event_loop()
 TZ = timezone(timedelta(hours=1))
 CLOCK = [datetime(2026, 12, 20, 1, 0, tzinfo=TZ)]
 CURVE = {15: 13.4, 20: 8.9, 25: 8.1, 30: 7.8, 35: 8.4, 40: 7.8, 45: 5.7, 50: 5.6, 55: 9.0, 60: 4.6}
@@ -150,7 +153,7 @@ class Rig:
 
     def restart(self):
         self.c = coordinator_module.DHWCoordinator(self.hass, self.entry)
-        asyncio.run(self.c.async_setup())
+        LOOP.run_until_complete(self.c.async_setup())
 
     def set(self, **values):
         for name, value in values.items():
@@ -178,7 +181,7 @@ class Rig:
 
     def tick(self, count=1):
         for _ in range(count):
-            data = asyncio.run(self.c._async_update_data())
+            data = LOOP.run_until_complete(self.c._async_update_data())
             CLOCK[0] += timedelta(minutes=1)
         return data
 
