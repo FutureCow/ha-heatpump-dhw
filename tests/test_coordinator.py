@@ -627,7 +627,7 @@ def test_shower_warning_across_the_switch_to_summer_time(rig, clock):
 
 # 21. COP: only heat the tank sensor can see counts
 
-def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0, restart_at=None, shower_at=None):
+def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0, restart_at=None, shower_at=None, power=True):
     """Manual run to 54 °C with the plug metering the pump. Returns the session COP after every minute.
 
     The pump draws 360 W while the sensor sits still for `lag` minutes (it heats
@@ -635,7 +635,7 @@ def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0, restart_at=None,
     0.1 °C a minute. With steps the meter reports in 0.1 kWh steps like the plug,
     which still had `unreported` kWh from before the start to report. Home Assistant
     restarts after `restart_at` minutes of heating; a shower after `shower_at` minutes
-    takes 5 °C off and brings the lag back.
+    takes 5 °C off and brings the lag back. Without power there is only the meter.
     """
     r.c.manual_heat_enabled = True
     meter, shown = 100.0 + unreported, 100.0
@@ -651,7 +651,7 @@ def metered_run(r, lag, temp=45.0, steps=False, unreported=0.0, restart_at=None,
             temp += 0.1 if on_for > lag else 0.0
         if not steps or meter - shown >= 0.1:
             shown = meter
-        r.set(temp=round(temp, 1), power=watts, meter=round(shown, 4))
+        r.set(temp=round(temp, 1), power=watts if power else "unavailable", meter=round(shown, 4))
         if r.on and on_for == restart_at:
             r.restart()
         seen.append(r.tick()["session_cop"])
@@ -702,6 +702,13 @@ def test_hours_of_heating_without_any_rise_show_in_the_cop(rig):
     tank has a fault, and that must not stay out of the COP as well."""
     cop = metered_run(rig(45, price=False), lag=300)[-1]
     assert cop is not None and cop < 1
+
+
+def test_start_up_time_leaves_the_cop_as_it_is_without_a_power_sensor(rig):
+    """Its share was taken from the power reading only, so without one nothing was left out."""
+    straight = metered_run(rig(45, price=False), lag=0)[-1]
+    lagging = metered_run(rig(45, price=False), lag=60, power=False)[-1]
+    assert straight and lagging == pytest.approx(straight, abs=0.02)
 
 
 def test_session_cop_waits_until_it_means_something(rig):
@@ -822,3 +829,13 @@ def test_a_missing_price_costs_what_the_last_one_did(rig):
         data = r.tick()
     assert r.on
     assert data["session_cost"] == pytest.approx(0.3 * 0.0075 * 30, abs=0.001)
+
+
+def test_no_costs_without_a_price_sensor(rig):
+    """After the price sensor was removed from the settings, its last price stayed in use."""
+    r = rig(45, price=False)
+    r.tick()
+    del r.entry.data["dynamic_price_sensor"]
+    r.restart()
+    assert metered_run(r, lag=0)[-1]
+    assert r.c._last_session["cost"] == 0

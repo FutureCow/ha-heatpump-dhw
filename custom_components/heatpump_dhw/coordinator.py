@@ -358,7 +358,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         self._month_start_meter = stored.get("month_start_meter")
         self._year_start_meter = stored.get("year_start_meter")
         self._last_session = stored.get("last_session", {})
-        self._last_price_eur = stored.get("last_price_eur")
+        # Bridges a sensor that drops out, not one taken out of the settings.
+        self._last_price_eur = stored.get("last_price_eur") if self.cfg.get(CONF_DYNAMIC_PRICE_SENSOR) else None
         self._session_start_temp = stored.get("session_start_temp")
         self._meter_last = stored.get("meter_last")
         if self._meter_last is None and self._month_start_meter is not None:
@@ -2346,8 +2347,8 @@ class DHWCoordinator(DataUpdateCoordinator):
                 # sensor. Counting that hour's electricity without its heat put a
                 # night session at a COP of 2.58 that ran at about 3. The meter
                 # only moves in 0.1 kWh steps, so the share is taken from the
-                # power reading.
-                excluded = (power_w or 0) * UPDATE_INTERVAL / 3_600_000
+                # power reading as long as there is one.
+                excluded = kwh_delta if power_w is None else power_w * UPDATE_INTERVAL / 3_600_000
                 sess["cop_excluded_kwh"] = sess.get("cop_excluded_kwh", 0.0) + excluded
                 self._monthly_heating_kwh -= excluded
                 self._yearly_heating_kwh -= excluded
