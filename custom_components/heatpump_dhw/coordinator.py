@@ -1936,7 +1936,13 @@ class DHWCoordinator(DataUpdateCoordinator):
                 max_val = float(state.attributes.get("max", 100))
                 clamped = max(min_val, min(max_val, temp))
                 if clamped != temp:
-                    _LOGGER.warning(
+                    # Raising a target to the boiler's minimum is routine: the
+                    # session still ends at its own target, because the pump is
+                    # switched off there. Some boilers start at 55 °C, so every
+                    # shower or preheat session logged a warning. Lowering one
+                    # means the target can never be reached, which does matter.
+                    log = _LOGGER.debug if clamped > temp else _LOGGER.warning
+                    log(
                         "DHW: target temp %.1f°C clamped to %.1f°C (entity range %.1f–%.1f)",
                         temp, clamped, min_val, max_val,
                     )

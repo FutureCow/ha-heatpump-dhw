@@ -1,5 +1,6 @@
 """One test per way the controller has misbehaved, or could."""
 import asyncio
+import logging
 from datetime import timedelta
 
 from conftest import CLOCK, CURVE
@@ -339,3 +340,22 @@ def test_consecutive_block_falls_back_to_loose_slots_across_a_gap_in_the_feed(ri
     r = rig(47)
     prices = [(CLOCK[0] + timedelta(minutes=15 * q), 0.3) for q in (0, 1, 2, 4, 5)]
     assert len(r.c._select_slots(prices, 4, 15, consecutive=True, running=False)) == 4
+
+
+# 14. Setpoint outside the boiler's range
+
+def warnings(caplog):
+    return [rec.getMessage() for rec in caplog.records if rec.levelno >= logging.WARNING]
+
+
+def test_raising_the_target_to_the_boiler_minimum_is_not_a_warning(rig, caplog):
+    r = rig(45)
+    r.sensors["setpoint"].attributes["min"] = 55
+    asyncio.run(r.c._set_target_temp(50))
+    assert r.setpoints == [55] and not warnings(caplog)
+
+
+def test_a_target_above_the_boiler_maximum_is_a_warning(rig, caplog):
+    r = rig(45)
+    asyncio.run(r.c._set_target_temp(80))
+    assert r.setpoints == [70] and warnings(caplog)
