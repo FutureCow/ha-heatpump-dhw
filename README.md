@@ -157,25 +157,26 @@ Herstart Home Assistant na het toevoegen.
 
 **Stap 2 — Card toevoegen aan je dashboard**
 
+De namen beginnen met de naam van het apparaat in Home Assistant, standaard "Heat Pump DHW". Heb je het hernoemd, dan zie je op de pagina van het apparaat hoe de entiteiten bij jou heten.
+
 ```yaml
 type: custom:heatpump-dhw-card
 title: Warmtepomp Boiler
-temp_sensor: sensor.dhw_boiler_temp
-mode_sensor: sensor.dhw_active_mode
-status_sensor: sensor.dhw_status_text
-power_sensor: sensor.dhw_power_w              # optioneel
-session_kwh_sensor: sensor.dhw_session_kwh
-session_cost_sensor: sensor.dhw_session_cost
-next_heating_sensor: sensor.dhw_next_heating
-heat_up_sensor: sensor.dhw_heat_up_duration_min  # optioneel
+temp_sensor: sensor.heat_pump_dhw_boiler_temperatuur
+mode_sensor: sensor.heat_pump_dhw_actieve_modus
+status_sensor: sensor.heat_pump_dhw_status
+power_sensor: sensor.heat_pump_dhw_huidig_vermogen  # optioneel
+session_kwh_sensor: sensor.heat_pump_dhw_sessie_energie
+session_cost_sensor: sensor.heat_pump_dhw_sessie_kosten
+next_heating_sensor: sensor.heat_pump_dhw_volgende_verwarming
 price_forecast_sensor: sensor.zonneplan_current_electricity_tariff  # voor prijsgrafiek
 target_temp_sensor: number.boiler_setpoint    # optioneel, doeltemperatuur in grafiek
-solar_switch: switch.dhw_solar_mode
-price_switch: switch.dhw_price_mode
-boost_switch: switch.dhw_boost_mode
-vacation_switch: switch.dhw_vacation_mode
-legionella_switch: switch.dhw_legionella_mode
-heat_now_button: button.heat_pump_dhw_airwell_zet_aan  # optioneel, directe verwarmingsknop
+manual_switch: switch.heat_pump_dhw_handmatig_verwarmen  # optioneel, grote knop
+solar_switch: switch.heat_pump_dhw_zonne_energie_modus
+price_switch: switch.heat_pump_dhw_schema_prijs_modus
+boost_switch: switch.heat_pump_dhw_boost_modus
+vacation_switch: switch.heat_pump_dhw_op_vakantie
+legionella_switch: switch.heat_pump_dhw_legionella_preventie
 ```
 
 ### Configuratie-opties
@@ -183,21 +184,20 @@ heat_now_button: button.heat_pump_dhw_airwell_zet_aan  # optioneel, directe verw
 | Optie | Vereist | Beschrijving |
 |-------|---------|-------------|
 | `temp_sensor` | ✅ | Boiler watertemperatuur sensor |
-| `mode_sensor` | ✅ | Actieve modus sensor (`sensor.dhw_active_mode`) |
+| `mode_sensor` | ✅ | Actieve modus sensor (`sensor.heat_pump_dhw_actieve_modus`) |
 | `status_sensor` | aanbevolen | Status tekst sensor |
 | `power_sensor` | — | Huidig vermogen in W |
 | `session_kwh_sensor` | — | kWh verbruik huidige sessie |
 | `session_cost_sensor` | — | Kosten huidige sessie |
 | `next_heating_sensor` | aanbevolen | Timestamp volgende geplande verwarming |
-| `heat_up_sensor` | — | Gemiddelde opwarmtijd in minuten |
 | `price_forecast_sensor` | — | Prijsvoorspelling sensor (zelfde als in integratie-configuratie) — activeert de prijsgrafiek |
 | `target_temp_sensor` | — | Setpoint-entiteit van de boiler; als niet opgegeven wordt de doeltemperatuur uit de statustekst gehaald |
+| `manual_switch` | — | Schakelaar handmatig verwarmen, als grote knop |
 | `solar_switch` | — | Schakelaar zonne-energiemodus |
 | `price_switch` | — | Schakelaar prijsmodus |
 | `boost_switch` | — | Schakelaar boost modus |
-| `vacation_switch` | — | Schakelaar vakantie modus |
+| `vacation_switch` | — | Schakelaar "Op vakantie" |
 | `legionella_switch` | — | Schakelaar legionella preventie |
-| `heat_now_button` | — | `button` entiteit om direct te starten met verwarmen |
 
 ### Prijsgrafiek
 
@@ -305,10 +305,10 @@ Meer dan 12 uur voor de douche verwarmt hij tot de voorverwarmtemperatuur, daarn
 
 De vakantie modus houdt de boiler op een minimale temperatuur (standaard 40°C) bij afwezigheid. Zakt de tank onder het minimum, dan verwarmt hij tot een paar graden erboven: minstens 4 °C, of de boiler activeringsdrempel als die groter is. Er zijn twee schakelaars:
 
-### Schakelaar 1 — "Vakantie modus" (`switch.dhw_vacation_mode`)
+### Schakelaar 1 — "Vakantie detectie" (`switch.heat_pump_dhw_vakantie_detectie`)
 Zet de automatische afwezigheidsdetectie aan of uit. Als een aanwezigheid-sensor is ingesteld en deze geeft langer dan de ingestelde drempel (standaard 24 uur) `off`/`not_home` aan, gaat "Op vakantie" automatisch aan. Als deze schakelaar uit staat, wordt er nooit automatisch vakantie modus geactiveerd.
 
-### Schakelaar 2 — "Op vakantie" (`switch.dhw_on_vacation`)
+### Schakelaar 2 — "Op vakantie" (`switch.heat_pump_dhw_op_vakantie`)
 De werkelijke vakantie-toestand. Dit is de schakelaar die het verwarmingsgedrag bepaalt.
 
 | Situatie | Gedrag |
@@ -317,7 +317,7 @@ De werkelijke vakantie-toestand. Dit is de schakelaar die het verwarmingsgedrag 
 | Automatisch aan (via afwezigheidsdetectie) | Gaat automatisch uit zodra je thuiskomt (presence sensor). |
 | Handmatig uit | Reset ook de afwezigheidsdetectie direct. |
 
-**Op afstand uitzetten** — zet `switch.dhw_on_vacation` uit via de HA app onderweg. De boiler valt terug op de normale schema's (douche-schema's, prijsmodus).
+**Op afstand uitzetten** — zet `switch.heat_pump_dhw_op_vakantie` uit via de HA app onderweg. De boiler valt terug op de normale schema's (douche-schema's, prijsmodus).
 
 **Douche schema's tijdens vakantie** — schema's worden automatisch overgeslagen zolang "Op vakantie" actief is. Na het uitzetten worden schema's weer normaal uitgevoerd.
 
