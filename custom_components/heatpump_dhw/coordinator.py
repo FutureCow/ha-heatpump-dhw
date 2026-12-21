@@ -69,6 +69,7 @@ from .const import (
     MIN_CYCLE_MINUTES,
     MIN_HEAT_UP_SAMPLE_MINUTES,
     DRAW_OFF_DROP_C,
+    DRAW_OFF_WINDOW_MINUTES,
     LOSS_CONFIRM_MINUTES,
     LOSS_SETTLE_MINUTES,
     LOSS_WINDOW_DROP_C,
@@ -221,6 +222,8 @@ class DHWCoordinator(DataUpdateCoordinator):
         # tank was stirred to begin with and nothing has been drawn off yet.
         self._mixed_at: tuple[datetime, float] | None = None
         self._session_mixed: bool = False
+        # Readings of the last DRAW_OFF_WINDOW_MINUTES since the stop.
+        self._recent_temps: list[tuple[datetime, float]] = []
         self._heat_rate_by_temp: dict[int, list[float]] = {}  # bucket floor °C -> rate samples
         self._last_heat_rate_temp: float | None = None  # baseline for curve learning
         self._last_heat_rate_time: datetime | None = None
@@ -799,17 +802,26 @@ class DHWCoordinator(DataUpdateCoordinator):
         """At a stop: whether this session leaves the tank stirred, and at what temperature."""
         stirred = self._session_mixed and boiler_temp is not None
         self._mixed_at = (now, boiler_temp) if stirred else None
+        self._recent_temps = []
 
     def _watch_for_draw_off(
         self, now: datetime, boiler_temp: float | None, ambient_temp: float | None
     ) -> None:
-        """Forget the stirred tank once it has lost more than standing losses explain."""
+        """Forget the stirred tank once water has been drawn off.
+
+        A quick fall is a draw-off whatever the tank is thought to lose. Smaller ones
+        show once it has lost more since the stop than standing losses explain.
+        """
         if self._mixed_at is None or boiler_temp is None:
             return
+        window = timedelta(minutes=DRAW_OFF_WINDOW_MINUTES)
+        self._recent_temps = [(at, temp) for at, temp in self._recent_temps if now - at <= window]
+        self._recent_temps.append((now, boiler_temp))
+        quick_fall = max(temp for _, temp in self._recent_temps) - boiler_temp
         since, left_at = self._mixed_at
         hours = max(0.0, (now - since).total_seconds() / 3600)
         expected = self._loss_rate_at(boiler_temp, ambient_temp) * hours
-        if boiler_temp < left_at - expected - DRAW_OFF_DROP_C:
+        if quick_fall > DRAW_OFF_DROP_C or boiler_temp < left_at - expected - DRAW_OFF_DROP_C:
             self._mixed_at = None
 
     def _handle_period_resets(self, meter_kwh: float | None, now: datetime) -> None:

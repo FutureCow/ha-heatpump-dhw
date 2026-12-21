@@ -516,6 +516,16 @@ def test_no_restart_right_after_a_stop_on_a_tank_just_heated(rig):
         assert not r.on
 
 
+def stopped_before(rig, temp, stop_temp, **ago):
+    """A tank at `temp` with nothing drawn off since the pump stopped at `stop_temp`."""
+    r = with_lag(rig, 55, temp, hour=12, price=False)
+    r.hass.stored.update(mixed_since=(CLOCK[0] - timedelta(**ago)).isoformat(), mixed_temp=stop_temp)
+    r.restart()
+    r.tick()
+    assert r.c._startup_lag_minutes(CLOCK[0], running=False) == 0
+    return r
+
+
 def test_water_drawn_off_after_a_stop_brings_the_start_up_time_back(rig):
     r = stopped_at_the_shower_target(rig)
     r.set(temp=49.0)
@@ -525,6 +535,44 @@ def test_water_drawn_off_after_a_stop_brings_the_start_up_time_back(rig):
     r.set(temp=45.0)
     r.tick()
     assert r.c._startup_lag_minutes(CLOCK[0], running=False) > 50
+
+
+def test_a_quick_fall_is_a_draw_off_whatever_the_loss_is_thought_to_be(rig):
+    """With the loss assumed at 0.5 °C/h where it is 0.3, ten hours of standing still
+    left room for another 2 °C of hot water: a short shower went unnoticed."""
+    r = stopped_before(rig, 50, stop_temp=53.0, hours=10)
+    for temp in (49.7, 49.4, 49.1, 48.8, 48.5):
+        r.set(temp=temp)
+        r.tick(5)
+    assert r.c._startup_lag_minutes(CLOCK[0], running=False) > 50
+
+
+def test_small_draw_offs_add_up_to_a_draw_off(rig):
+    """Washing up takes a few tenths at a time, never a quick fall."""
+    r = stopped_before(rig, 53, stop_temp=53.0, minutes=0)
+    temp = 53.0
+    for _ in range(4):
+        temp = stand(r, 60, temp - 0.6)
+    assert r.c._startup_lag_minutes(CLOCK[0], running=False) > 50
+
+
+def test_settling_after_a_stop_is_not_a_draw_off(rig):
+    """The quickest fall in ten days without water drawn off: 0.8 °C in half an hour."""
+    r = stopped_before(rig, 53, stop_temp=53.0, minutes=0)
+    stand(r, 45, 53.0, lambda minute: 0.65 / 30)
+    assert r.c._startup_lag_minutes(CLOCK[0], running=False) == 0
+
+
+def test_the_dip_of_a_short_run_is_not_a_draw_off(rig):
+    """At a start the pump stirs up cold water, and the reading drops by up to 0.9 °C."""
+    r = stopped_before(rig, 52, stop_temp=52.5, hours=2)
+    r.c.manual_heat_enabled = True
+    r.set(temp=51.1)
+    r.tick(12)
+    assert r.on
+    r.c.manual_heat_enabled = False
+    stand(r, 15, 51.1, lambda minute: 0.02)
+    assert not r.on and r.c._startup_lag_minutes(CLOCK[0], running=False) == 0
 
 
 def test_a_start_on_a_tank_just_heated_teaches_no_start_up_time(rig):

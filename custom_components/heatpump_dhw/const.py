@@ -192,6 +192,10 @@ MIN_SESSION_COP_KWH = 0.3
 # A fall this far below the last counted temperature while heating is hot water
 # being drawn off, not the start-up dip of a few tenths that a session recovers.
 DRAW_OFF_DROP_C = 1.0
+# While the pump is off, the same fall within this many minutes is a draw-off: in ten
+# days those took at least 1.6 °C, against 0.8 at most for a tank left alone, also
+# while the stirred water settles after a stop.
+DRAW_OFF_WINDOW_MINUTES = 30
 DEFAULT_HEAT_RATE = 5.0  # °C/h fallback when no curve data is learned yet
 # Start-up lag: after the pump comes on, the compressor heats the cold water at
 # the bottom of the tank first and the sensor stays put, measured at 25–75
